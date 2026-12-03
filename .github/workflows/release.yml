@@ -1,34 +1,207 @@
-name: Node Release
+name: Release
+
+# This workflow handles latest, beta, and alpha releases:
+# - Latest: Triggered by GitHub releases (tag vX.Y.Z)
+# - Beta: Triggered by pushes to beta-X.Y.Z branches
+# - Alpha: Triggered by pushes to alpha-X.Y.Z branches
 
 on:
   release:
-    types: [published]
+    types: [released]
+  push:
+    branches:
+      - beta-*.*.*
+      - alpha-*.*.*
+  workflow_dispatch:
+
+# The npm publish job asks for `id-token: write` itself (see below). The other jobs run shared
+# workflows and third-party actions, which must not be able to get a publish token.
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build_and_test:
+  determine-release-type:
+    name: Determine Release Type
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'homebridge/camera-utils' }}
+    outputs:
+      release_type: ${{ steps.release-type.outputs.type }}
+      npm_tag: ${{ steps.release-type.outputs.tag }}
+      version: ${{ steps.get_version.outputs.version }}
+    steps:
+      - name: Determine release type
+        id: release-type
+        # The branch name reaches the script as an environment variable, never as script text.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            echo "type=latest" >> $GITHUB_OUTPUT
+            echo "tag=latest" >> $GITHUB_OUTPUT
+          elif [[ "$REF" == refs/heads/beta-* ]]; then
+            echo "type=beta" >> $GITHUB_OUTPUT
+            echo "tag=beta" >> $GITHUB_OUTPUT
+          elif [[ "$REF" == refs/heads/alpha-* ]]; then
+            echo "type=alpha" >> $GITHUB_OUTPUT
+            echo "tag=alpha" >> $GITHUB_OUTPUT
+          else
+            echo "type=none" >> $GITHUB_OUTPUT
+            echo "tag=none" >> $GITHUB_OUTPUT
+            echo "No valid release type detected - skipping publish"
+          fi
+
+      - name: Get Release Tag (Latest Only)
+        if: steps.release-type.outputs.type == 'latest'
+        id: get_version
+        uses: jannemattila/get-version-from-tag@22de24a56e53ef11268538c9e6a77659a142afa7 # v4
+
+      - name: Tag Info (Latest Only)
+        if: steps.release-type.outputs.type == 'latest'
+        env:
+          REF: ${{ github.ref }}
+          VERSION: ${{ steps.get_version.outputs.version }}
+        run: |
+          echo "Release Tag: $REF"
+          echo "Latest Tag: $VERSION"
+
+      - name: Tag Info Matches (Latest Only)
+        if: steps.release-type.outputs.type == 'latest' && endsWith(github.ref, steps.get_version.outputs.version)
+        run: |
+          echo Latest Tag matches Release tag
+
+      - name: Tag Info Doesn't Match (Latest Only)
+        if: steps.release-type.outputs.type == 'latest' && !endsWith(github.ref, steps.get_version.outputs.version)
+        run: |
+          echo Latest Tag does not matches Release tag
+          exit 1
+
+  build_and_test_latest:
+    needs: determine-release-type
+    name: Build and Test ${{ needs.determine-release-type.outputs.version }}
+    if: needs.determine-release-type.outputs.release_type == 'latest'
     uses: homebridge/.github/.github/workflows/nodejs-build-and-test.yml@latest
     with:
       enable_coverage: true
     secrets:
       token: ${{ secrets.GITHUB_TOKEN }}
 
-  publish:
-    needs: build_and_test
-
-    if: ${{ github.repository == 'homebridge/camera-utils' }}
-
-    uses: homebridge/.github/.github/workflows/npm-publish-esm.yml@latest
+  build_and_test_beta:
+    needs: determine-release-type
+    name: Build and Test (Beta)
+    if: needs.determine-release-type.outputs.release_type == 'beta'
+    uses: homebridge/.github/.github/workflows/nodejs-build-and-test.yml@latest
+    with:
+      enable_coverage: false
     secrets:
-      npm_auth_token: ${{ secrets.npm_token }}
+      token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    needs: [determine-release-type, build_and_test_latest, build_and_test_beta]
+    if: |
+      always() &&
+      needs.determine-release-type.outputs.release_type != 'none' &&
+      (needs.determine-release-type.outputs.release_type == 'alpha' ||
+       needs.build_and_test_latest.result == 'success' ||
+       needs.build_and_test_latest.result == 'skipped') &&
+      (needs.build_and_test_beta.result == 'success' ||
+       needs.build_and_test_beta.result == 'skipped')
+    name: Publish to npm (${{ needs.determine-release-type.outputs.npm_tag }})
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: write
+    outputs:
+      npm_version: ${{ steps.get-published-version.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      # npm 11.5.1 is the first version that can publish with OIDC. Stay on npm 11, so a new major
+      # version of npm is not picked up by the job that publishes without anyone looking at it first.
+      - name: Upgrade npm for OIDC support
+        run: npm install -g npm@^11.5.1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Handle prerelease versioning
+        if: needs.determine-release-type.outputs.release_type == 'beta' || needs.determine-release-type.outputs.release_type == 'alpha'
+        env:
+          REF: ${{ github.ref }}
+          RELEASE_TYPE: ${{ needs.determine-release-type.outputs.release_type }}
+        run: |
+          # Download versioning script from homebridge/.github
+          mkdir -p .github
+          wget -q https://raw.githubusercontent.com/homebridge/.github/latest/.github/npm-version-script-esm.js -O .github/npm-version-script-esm.js
+
+          # Run the script to set base version
+          node .github/npm-version-script-esm.js "$REF" "$RELEASE_TYPE"
+
+          # Add prerelease suffix
+          npm version pre --preid="$RELEASE_TYPE" --no-git-tag-version
+
+      - name: Build
+        run: npm run build
+
+      - name: Publish to npm with OIDC
+        env:
+          NPM_TAG: ${{ needs.determine-release-type.outputs.npm_tag }}
+        run: npm publish --tag "$NPM_TAG" --provenance --access public
+
+      - name: Get published version
+        id: get-published-version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Published version: $VERSION"
+
+  pre-release:
+    needs: [determine-release-type, publish]
+    name: Create GitHub Pre-Release
+    if: |
+      always() &&
+      needs.publish.result == 'success' &&
+      github.repository == 'homebridge/camera-utils' &&
+      (needs.determine-release-type.outputs.release_type == 'beta' || needs.determine-release-type.outputs.release_type == 'alpha')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create nightly release
+        id: create_release
+        uses: viperproject/create-nightly-release@57d9a49ddd9a99ac251861663ae92972b6c2607b # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ needs.publish.outputs.npm_version }}
+          release_name: v${{ needs.publish.outputs.npm_version }}
+          body: |
+            v${{ needs.publish.outputs.npm_version }}
+          keep_num: 5
+          keep_tags: false
 
   github-releases-to-discord:
     name: Discord Webhooks
-    needs: [build_and_test,publish]
+    needs: [determine-release-type, publish]
+    if: |
+      always() &&
+      needs.publish.result == 'success' &&
+      github.repository == 'homebridge/camera-utils'
     uses: homebridge/.github/.github/workflows/discord-webhooks.yml@latest
     with:
-      title: "Camera Utils Release"
+      title: "Camera Utils ${{ needs.determine-release-type.outputs.release_type == 'latest' && 'Release' || 'Beta Release' }}"
       description: |
-        Version `v${{ needs.publish.outputs.NPM_VERSION }}`
-      url: "https://github.com/homebridge/camera-utils/releases/tag/v${{ needs.publish.outputs.NPM_VERSION }}"
+        Version `v${{ needs.publish.outputs.npm_version }}`
+      url: "https://github.com/homebridge/camera-utils/releases/tag/v${{ needs.publish.outputs.npm_version }}"
     secrets:
       DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL_LATEST }}
