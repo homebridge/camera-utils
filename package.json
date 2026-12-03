@@ -29,6 +29,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./webrtc": {
+      "types": "./dist/webrtc/index.d.ts",
+      "default": "./dist/webrtc/index.js"
+    },
     "./dist/*": "./dist/*",
     "./package.json": "./package.json"
   },
@@ -87,6 +91,15 @@
     "typedoc": "^0.28.20",
     "typescript": "^6.0.3",
     "vite": "^8.4.1",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "werift": "0.29.2"
+  },
+  "peerDependencies": {
+    "werift": "0.29.2"
+  },
+  "peerDependenciesMeta": {
+    "werift": {
+      "optional": true
+    }
   }
 }
