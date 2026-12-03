@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
-### [4.0.0-beta.0](https://github.com/homebridge/camera-utils/compare/v3.0.0...v4.0.0-beta.0) (2026-12-02)
+## v4.0.0 (pending)
 
 ### Breaking Changes
 
@@ -25,6 +25,9 @@ All notable changes to this project will be documented in this file. See [standa
 * remove the leftover Jest ESLint config from `test/`, so test files are linted again
 * remove stale entries from `.npmignore`
 * expand the test suite from 11 to 54 tests (about 92% line coverage)
+* CI: align workflows with homebridge/ciao: one release workflow for latest, beta and alpha releases, publishing to npm with OIDC trusted publishing and provenance
+* CI: GitHub pre-releases now include release notes built from the commits and the pending changelog section, using the shared script from homebridge/.github
+* CI: add the docs check to the build, plus PR labeling and a check that PRs target a beta branch
 
 ### [3.0.0](https://github.com/homebridge/camera-utils/compare/v2.2.7...v3.0.0) (2024-11-03)
 

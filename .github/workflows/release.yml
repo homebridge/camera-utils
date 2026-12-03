@@ -166,6 +166,23 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Published version: $VERSION"
 
+      - name: Add publish summary
+        env:
+          VERSION: ${{ steps.get-published-version.outputs.version }}
+          RELEASE_TYPE: ${{ needs.determine-release-type.outputs.release_type }}
+          NPM_TAG: ${{ needs.determine-release-type.outputs.npm_tag }}
+        run: |
+          {
+            echo "## Published @homebridge/camera-utils"
+            echo
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`v$VERSION\` |"
+            echo "| Release type | \`$RELEASE_TYPE\` |"
+            echo "| npm tag | \`$NPM_TAG\` |"
+            echo "| Package | [View on npm](https://www.npmjs.com/package/@homebridge/camera-utils/v/$VERSION) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   pre-release:
     needs: [determine-release-type, publish]
     name: Create GitHub Pre-Release
@@ -177,6 +194,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history and tags, for the commit list in the notes
+
+      - name: Generate pre-release notes
+        env:
+          VERSION: ${{ needs.publish.outputs.npm_version }}
+          RELEASE_TYPE: ${{ needs.determine-release-type.outputs.release_type }}
+        run: |
+          # Shared script from homebridge/.github, like npm-version-script-esm.js in the publish job
+          wget -q https://raw.githubusercontent.com/homebridge/.github/latest/.github/scripts/generate-prerelease-notes.mjs -O "$RUNNER_TEMP/generate-prerelease-notes.mjs"
+          node "$RUNNER_TEMP/generate-prerelease-notes.mjs" \
+            --version "$VERSION" \
+            --type "$RELEASE_TYPE" \
+            --output "$RUNNER_TEMP/prerelease-notes.md"
+
       - name: Create nightly release
         id: create_release
         uses: viperproject/create-nightly-release@57d9a49ddd9a99ac251861663ae92972b6c2607b # v2
@@ -185,8 +217,7 @@ jobs:
         with:
           tag_name: v${{ needs.publish.outputs.npm_version }}
           release_name: v${{ needs.publish.outputs.npm_version }}
-          body: |
-            v${{ needs.publish.outputs.npm_version }}
+          body_path: ${{ runner.temp }}/prerelease-notes.md
           keep_num: 5
           keep_tags: false
 
