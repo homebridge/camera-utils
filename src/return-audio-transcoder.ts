@@ -2,8 +2,8 @@ import type { Buffer } from 'node:buffer'
 import type { FfmpegProcessOptions } from './ffmpeg-process.js'
 import { FfmpegProcess } from './ffmpeg-process.js'
 import { reservePorts } from './ports.js'
-import { getSsrc } from './rtp.js'
 import { RtpSplitter } from './rtp-splitter.js'
+import { getSsrc } from './rtp.js'
 import { createCryptoLine } from './srtp.js'
 
 interface Source {
@@ -63,7 +63,9 @@ export class ReturnAudioTranscoder {
         '-f',
         'sdp',
         '-acodec',
-        this.startStreamRequest.audio.codec === 'OPUS' ? 'libopus' : 'libfdk_aac',
+        this.startStreamRequest.audio.codec === 'OPUS'
+          ? 'libopus'
+          : 'libfdk_aac',
         '-i',
         'pipe:',
         '-map',
@@ -79,9 +81,18 @@ export class ReturnAudioTranscoder {
 
   public readonly reservedPortsPromise = reservePorts({ count: 2 })
 
-  // Removed duplicate constructor
+  private startPromise?: Promise<number>
 
-  async start() {
+  /**
+   * Starts the transcoder. Safe to call more than once: later calls return the
+   * same promise instead of writing the SDP and adding a message handler again.
+   */
+  start() {
+    this.startPromise ??= this.startTranscoding()
+    return this.startPromise
+  }
+
+  private async startTranscoding() {
     const [rtpPort, rtcpPort] = await this.reservedPortsPromise
     const {
       targetAddress,

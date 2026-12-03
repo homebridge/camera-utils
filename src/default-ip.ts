@@ -11,7 +11,7 @@ export async function getDefaultIpAddress(preferIpv6 = false) {
   const externalInfo = defaultInterface?.filter(info => !info.internal)
   const preferredFamily = preferIpv6 ? 'IPv6' : 'IPv4'
   const addressInfo
-      = externalInfo?.find(info => info.family === preferredFamily)
+    = externalInfo?.find(info => info.family === preferredFamily)
       || externalInfo?.[0]
 
   if (!addressInfo) {

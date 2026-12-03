@@ -12,6 +12,10 @@ export async function reservePorts({
   type?: 'udp' | 'tcp'
   attemptNumber?: number
 } = {}): Promise<number[]> {
+  if (count < 1) {
+    return []
+  }
+
   if (attemptNumber > 100) {
     throw new Error('Failed to reserve ports after 100 tries')
   }
@@ -51,10 +55,11 @@ export async function reservePorts({
 
 export function bindToPort(socket: Socket) {
   return new Promise<number>((resolve, reject) => {
-    socket.on('error', reject)
+    socket.once('error', reject)
 
     // 0 means select a random open port
     socket.bind(0, () => {
+      socket.off('error', reject)
       const { port } = socket.address() as AddressInfo
       resolve(port)
     })
