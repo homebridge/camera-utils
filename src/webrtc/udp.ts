@@ -4,6 +4,7 @@
  * Ported from homebridge-alexa (https://github.com/NorthernMan54/homebridge-alexa, src/lib/camera/udp.js).
  */
 import dgram from 'node:dgram'
+import fs from 'node:fs'
 
 const RECEIVE_BUFFER_SIZES = [8, 4, 2, 1].map(mb => mb * 1024 * 1024)
 
@@ -49,4 +50,20 @@ export function growReceiveBuffer(socket: dgram.Socket): number {
     } catch { /* over this platform's limit: try smaller */ }
   }
   return socket.getRecvBufferSize()
+}
+
+/**
+ * UDP packets the kernel dropped because a socket's receive buffer was full, host-wide (Linux); null where the
+ * host does not report it. `snmp` is replaceable for tests.
+ */
+export function receiveBufferDrops(snmp = '/proc/net/snmp'): number | null {
+  try {
+    const [names, values] = fs.readFileSync(snmp, 'utf8').split('\n').filter(l => l.startsWith('Udp:')).map(l => l.trim().split(/\s+/))
+    const drops = Number(values[names.indexOf('RcvbufErrors')])
+    return Number.isFinite(drops)
+      ? drops
+      : null
+  } catch {
+    return null
+  }
 }

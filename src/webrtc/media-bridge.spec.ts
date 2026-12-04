@@ -1,0 +1,90 @@
+import type { CameraStreamLike } from './media-bridge.js'
+import { Buffer } from 'node:buffer'
+import { describe, expect, it } from 'vitest'
+import { RTCPeerConnection } from 'werift'
+import { WebRTCBridge } from './media-bridge.js'
+
+const stream: CameraStreamLike = {
+  host: '127.0.0.1',
+  name: 'Test',
+  audioCodecs: async () => [],
+  setup: async ({ videoPort }) => ({
+    address: '127.0.0.1',
+    videoPort,
+    audioPort: videoPort,
+    ssrc: 1,
+    audioSsrc: 2,
+    srtpKey: Buffer.alloc(16, 1),
+    srtpSalt: Buffer.alloc(14, 2),
+    audioSrtpKey: Buffer.alloc(16, 1),
+    audioSrtpSalt: Buffer.alloc(14, 2),
+  }),
+  start: async () => {},
+}
+
+async function offer(): Promise<string> {
+  const pc = new RTCPeerConnection({ iceServers: [], iceUseDefaultStunServer: false })
+  pc.addTransceiver('video', { direction: 'recvonly' })
+  pc.addTransceiver('audio', { direction: 'recvonly' })
+  const description = await pc.createOffer()
+  await pc.setLocalDescription(description)
+  const sdp = pc.localDescription?.sdp ?? ''
+  await pc.close()
+  return sdp
+}
+
+const candidates = (sdp: string) => sdp.split(/\r?\n/).filter(l => l.startsWith('a=candidate'))
+
+describe('webRTCBridge ICE options', () => {
+  it('binds ICE to the interface asked for', async () => {
+    const bridge = new WebRTCBridge({ sessionId: 'a', stream, iceInterface: '127.0.0.1' })
+    const answer = await bridge.answer(await offer())
+    await bridge.close()
+    const found = candidates(answer)
+    expect(found.length).toBeGreaterThan(0)
+    expect(found.every(c => c.includes(' 127.0.0.1 '))).toBe(true)
+  })
+
+  it('answers with host candidates only when no ICE servers are given', async () => {
+    const bridge = new WebRTCBridge({ sessionId: 'b', stream })
+    const answer = await bridge.answer(await offer())
+    await bridge.close()
+    expect(candidates(answer).every(c => c.includes(' typ host'))).toBe(true)
+  })
+
+  it('does not wait past its gathering budget for an unreachable STUN server', async () => {
+    const bridge = new WebRTCBridge({
+      sessionId: 'c',
+      stream,
+      iceInterface: '127.0.0.1',
+      iceServers: [
+        { urls: 'stun:127.0.0.1:9' },
+      ],
+    })
+    const started = Date.now()
+    const answer = await bridge.answer(await offer())
+    await bridge.close()
+    expect(Date.now() - started).toBeLessThan(4000)
+    expect(candidates(answer).length).toBeGreaterThan(0)
+  }, 10_000)
+})
+
+describe('webRTCBridge stalls', () => {
+  it('reports why, then a stalled state, when the camera sends no video', async () => {
+    const reports: string[][] = []
+    const states: string[] = []
+    const bridge = new WebRTCBridge({
+      sessionId: 'd',
+      stream,
+      mediaTimeout: 200,
+      onStall: (what, why) => reports.push([what, why]),
+    })
+    bridge.onConnectionState(state => states.push(state))
+    await bridge.answer(await offer())
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    await bridge.close()
+    expect(states).toContain('stalled')
+    expect(reports).toHaveLength(1)
+    expect(reports[0][1]).toBe('the camera stopped streaming')
+  }, 10_000)
+})
