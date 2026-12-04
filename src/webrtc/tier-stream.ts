@@ -158,10 +158,14 @@ export class TierCameraStream extends HapCameraStream {
     if (!codec || !audio.tiers.length) {
       return []
     }
+    // start() always uses the first audio tier, so that is the only rate the camera will send
+    const sampleRate = audio.tiers[0].sampleRate
     return [
       {
         codec,
-        sampleRates: audio.tiers.map(t => t.sampleRate).filter((r): r is number => Boolean(r)),
+        sampleRates: sampleRate
+          ? [sampleRate]
+          : [],
       },
     ]
   }

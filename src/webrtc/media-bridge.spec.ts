@@ -88,3 +88,33 @@ describe('webRTCBridge stalls', () => {
     expect(reports[0][1]).toBe('the camera stopped streaming')
   }, 10_000)
 })
+
+describe('webRTCBridge audio sample rate', () => {
+  async function startedAudio(sampleRates: number[]): Promise<unknown> {
+    let audio: unknown
+    const bridge = new WebRTCBridge({
+      sessionId: `rate-${sampleRates.join('-')}`,
+      iceInterface: '127.0.0.1',
+      stream: {
+        ...stream,
+        audioCodecs: async () => [
+          { codec: 'opus', sampleRates },
+        ],
+        start: async (options) => {
+          audio = options.audio
+        },
+      },
+    })
+    await bridge.answer(await offer())
+    await bridge.close()
+    return audio
+  }
+
+  it('asks a classic camera for its highest rate up to 24 kHz', async () => {
+    expect(await startedAudio([8, 16, 24])).toEqual({ codec: 'opus', sampleRate: 24 })
+  })
+
+  it('takes the rate an iOS 27 camera offers above 24 kHz, so Opus timestamps are not stretched', async () => {
+    expect(await startedAudio([48])).toEqual({ codec: 'opus', sampleRate: 48 })
+  })
+})
