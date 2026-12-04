@@ -528,12 +528,15 @@ export class WebRTCBridge implements CameraBridge {
 
   private chooseAudio(codecs: Array<{ codec: AudioCodecName, sampleRates: number[] }>): { codec: AudioCodecName, sampleRate: number } {
     const chosen = codecs.find(c => c.codec === 'opus') ?? codecs[0] ?? { codec: 'opus' as const, sampleRates: [] }
+    // AAC-ELD is only ever the 16 kHz configuration all HAP cameras share. For Opus, a classic camera offers 8, 16 or
+    // 24 kHz and sends the rate asked for; an iOS 27 camera may offer only 32 or 48 kHz, and sends that whatever is
+    // asked. The rate must be the one the camera really sends, since OpusForwarder rescales its RTP timestamps by it.
+    const classic = chosen.sampleRates.filter(r => r <= 24)
     return {
       codec: chosen.codec,
-      // AAC-ELD is only ever the 16 kHz configuration all HAP cameras share
       sampleRate: chosen.codec === 'aac-eld'
         ? 16
-        : (Math.max(...chosen.sampleRates.filter(r => r <= 24), 0) || 16),
+        : (Math.max(...classic, 0) || chosen.sampleRates[0] || 16),
     }
   }
 
