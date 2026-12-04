@@ -19,14 +19,22 @@ import type { MediaStreamTrack, RTCPeerConnection, SrtcpSession, SrtpSession, We
 
 import crypto from 'node:crypto'
 
+import { DecodeWatch } from './decode-watch.js'
 import { CameraError } from './errors.js'
-import { AacEldToOpus, canConvertAudio, canConvertVideo, ffmpegVersion, findFfmpeg, HevcToH264 } from './ffmpeg.js'
+import { AacEldToOpus, canConvertAudio, canConvertVideo, ffmpegVersion, findFfmpeg, HevcToH264, prefersSmallTier } from './ffmpeg.js'
+import { h264StreamInfo } from './h264-info.js'
 import { H264ParamSetFixer, startsKeyframe } from './h264-param-sets.js'
 import { OpusForwarder } from './opus.js'
-import { bindSocket, growReceiveBuffer, localAddressFor } from './udp.js'
+import { bindSocket, growReceiveBuffer, localAddressFor, receiveBufferDrops } from './udp.js'
 
 /** ICE gathering budget: host candidates arrive within milliseconds, a stuck interface must not hold the answer */
 const GATHER_TIMEOUT = 2500
+/** Other interfaces' candidates of the wanted type arrive within a few ms of the first */
+const CANDIDATE_GRACE = 100
+/** Only routed, never sent to: finds the interface toward the internet */
+const DEFAULT_ROUTE_PROBE = '8.8.8.8'
+/** A receive buffer below this can overflow on a camera's keyframe burst */
+const SMALL_BUFFER = 1024 * 1024
 /** HAP cameras end a stream they get no RTCP for */
 const RTCP_INTERVAL = 1000
 /** At most one keyframe request to the camera in this time */
@@ -72,6 +80,21 @@ export interface BridgeStats {
   audioPackets: number
   decryptFailures: number
   keyframeRequests: number
+  /** Camera packets missing from the sequence on arrival: lost between the camera and this machine */
+  packetsLost: number
+  /** Keyframes in the video sent to the viewer */
+  keyframes: number
+  /** Packets the viewer reported missing (NACK): loss on the way to the viewer */
+  nacked: number
+  /** Keyframe requests from the viewer */
+  viewerKeyframeRequests: number
+}
+
+/** A STUN or TURN server for ICE */
+export interface IceServer {
+  urls: string | string[]
+  username?: string
+  credential?: string
 }
 
 export interface CameraBridge {
@@ -103,6 +126,40 @@ export interface CameraBridgeOptions {
   debug?: (message: string) => void
   /** Reported when ffmpeg fails to start or stops unexpectedly */
   warn?: (message: string) => void
+  /** Notable events of a view, in a line each: today, a stream converted because it is too large for the viewer */
+  info?: (message: string) => void
+  /**
+   * STUN and TURN servers for a viewer that is not on the local network. Absent or empty: host candidates only.
+   * With servers the answer also waits (within the gathering budget) for the candidate that matters most: a relay
+   * candidate when there is a TURN server, else a server-reflexive one.
+   */
+  iceServers?: IceServer[]
+  /**
+   * The local interface ICE gathers on: an IPv4 address, or 'default-route' for the interface toward the internet,
+   * so Docker bridges, VPNs and other virtual interfaces offer the viewer no candidates. Absent: every interface.
+   */
+  iceInterface?: 'default-route' | (string & {})
+  /**
+   * Milliseconds a viewer may ask for keyframes nonstop before the view is called stalled: it can not decode the
+   * camera's video, which can not be asked for another format. Absent: not checked. Also enables the warning for a
+   * small UDP receive buffer, and counting the packets this host drops.
+   */
+  decodeTimeout?: number
+  /** The highest H.264 level_idc (41 is 4.1, 1080p) the viewer decodes: a camera's H.264 above it is converted. Absent: passed through. */
+  maxH264Level?: number
+  /** Ask a camera in software on weak (ARM) hardware for its small tier (640x360) when its video is converted */
+  preferSmallVideo?: boolean
+  /** Called with what happened and what to check, just before a view is reported 'stalled' */
+  onStall?: (what: string, why: string) => void
+}
+
+/** The small tier's size and bitrate: 640x360, at most 600 kbps */
+function smallVideo(video: VideoParameters): VideoParameters {
+  return {
+    width: 640,
+    height: 360,
+    bitrate: Math.min(video.bitrate ?? 1500, 600),
+  }
 }
 
 /** Whether an RTP packet carries an H.264 IDR slice, a keyframe: a single NAL unit, a STAP-A aggregate or an FU-A fragment */
@@ -138,6 +195,8 @@ function isH264Keyframe(rtp: Buffer): boolean {
 }
 
 const WERIFT = 'werift' // not a literal in `import()`: see werift-types.ts
+
+let warnedSmallBuffer = false
 
 let werift: Promise<Werift> | undefined
 function loadWerift(): Promise<Werift> {
@@ -178,6 +237,13 @@ export class WebRTCBridge implements CameraBridge {
   // Video from the latest keyframe on, held until the browser is connected: packets sent before then are lost,
   // and the camera may not send another keyframe when asked
   private connected = false
+  private decodeWatch?: DecodeWatch
+  private receiveBuffer = 0
+  private dropsAtStart: number | null = null
+  private videoChecked = false
+  private gatherDeadline = 0
+  private wantedCandidate?: 'relay' | 'srflx'
+  private candidateArrived?: Promise<void>
   private held: Buffer[] = []
   private closed = false
   private audioConfig: { codec: AudioCodecName, sampleRate: number } = { codec: 'opus', sampleRate: 16 }
@@ -193,6 +259,10 @@ export class WebRTCBridge implements CameraBridge {
     audioPackets: 0,
     decryptFailures: 0,
     keyframeRequests: 0,
+    packetsLost: 0,
+    keyframes: 0,
+    nacked: 0,
+    viewerKeyframeRequests: 0,
   }
 
   public audio = false
@@ -201,6 +271,9 @@ export class WebRTCBridge implements CameraBridge {
 
   constructor(private readonly options: CameraBridgeOptions) {
     this.mediaTimeout = options.mediaTimeout ?? MEDIA_TIMEOUT
+    if (options.decodeTimeout) {
+      this.decodeWatch = new DecodeWatch(options.decodeTimeout)
+    }
   }
 
   public get stats(): BridgeStats {
@@ -230,10 +303,33 @@ export class WebRTCBridge implements CameraBridge {
     }
   }
 
-  private createPeer(): void {
+  /** The address ICE binds to, when it is to bind to one */
+  private async iceAddress(): Promise<string | undefined> {
+    const { iceInterface } = this.options
+    if (iceInterface !== 'default-route') {
+      return iceInterface
+    }
+    return localAddressFor(DEFAULT_ROUTE_PROBE).catch((e: Error) => {
+      this.options.debug?.(`no default route, gathering on every interface: ${e.message}`)
+      return undefined
+    })
+  }
+
+  private createPeer(address?: string): void {
     const { RTCPeerConnection, RTCRtpCodecParameters, MediaStreamTrack } = this.lib
+    // Without servers the viewer is expected to be reachable: host candidates only
+    const iceServers = this.options.iceServers ?? []
     this.pc = new RTCPeerConnection({
-      iceServers: [], // the viewer is expected to be reachable: host candidates only
+      iceServers,
+      ...(address
+        ? {
+            iceInterfaceAddresses: { udp4: address },
+          }
+        : {}),
+      // werift's setLocalDescription waits for STUN (5 s by default) and TURN TCP/TLS (8 s): both must fit the answer deadline
+      ...(iceServers.length
+        ? { iceStunGatherTimeout: 2, iceTurnConnectTimeout: 2 }
+        : {}),
       iceUseDefaultStunServer: false,
       iceUseIpv6: false,
       iceUseLinkLocalAddress: false,
@@ -260,8 +356,26 @@ export class WebRTCBridge implements CameraBridge {
     })
     this.track = new MediaStreamTrack({ kind: 'video' })
     this.audioTrack = new MediaStreamTrack({ kind: 'audio' })
+    // The answer is not trickled, so it waits for the candidate that matters most
+    const urls = iceServers.flatMap(server => server.urls)
+    this.wantedCandidate = urls.some(url => /^turns?:/.test(url))
+      ? 'relay'
+      : (urls.some(url => url.startsWith('stun:'))
+          ? 'srflx'
+          : undefined)
+    const pc = this.pc
+    this.candidateArrived = new Promise<void>((resolve) => {
+      pc.onIceCandidate.subscribe((candidate) => {
+        if (candidate && this.wantedCandidate && candidate.candidate.includes(` typ ${this.wantedCandidate}`)) {
+          resolve()
+        }
+      })
+    })
     this.pc.connectionStateChange.subscribe((state) => {
       this.options.debug?.(`connection ${this.options.sessionId} ${state}`)
+      if (state === 'connected') {
+        this.logRoute()
+      }
       this.emitState(state as ConnectionState)
       if (state === 'connected' && !this.connected) {
         this.connected = true
@@ -270,10 +384,21 @@ export class WebRTCBridge implements CameraBridge {
     })
   }
 
+  /** The candidate pair ICE chose: which address media goes from, and to where */
+  private logRoute(): void {
+    const pair = this.pc?.iceTransports.map(t => t.getSelectedCandidatePair()).find(Boolean)
+    const describe = (c: { type: string, address: string, port: number }) => `${c.type} ${c.address}:${c.port}`
+    this.options.debug?.(`route ${pair
+      ? `${describe(pair.local)} -> ${describe(pair.remote)}`
+      : 'none selected'}`)
+  }
+
   public async answer(offerSdp: string): Promise<string> {
     this.lib = await loadWerift()
     this.checkOpen()
-    this.createPeer()
+    const address = await this.iceAddress()
+    this.checkOpen()
+    this.createPeer(address)
     const pc = this.pc as RTCPeerConnection
     await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp })
     this.checkOpen()
@@ -284,8 +409,11 @@ export class WebRTCBridge implements CameraBridge {
     }
     video.setDirection('sendonly')
     await video.sender.replaceTrack(this.track as MediaStreamTrack)
-    video.sender.onPictureLossIndication.subscribe(() => this.requestKeyframe())
-    video.sender.onFullIntraRequest.subscribe(() => this.requestKeyframe())
+    video.sender.onPictureLossIndication.subscribe(() => this.viewerKeyframeRequest(true))
+    video.sender.onFullIntraRequest.subscribe(() => this.viewerKeyframeRequest(false))
+    video.sender.onGenericNack.subscribe((nack) => {
+      this.counts.nacked += nack.lost.length
+    })
     const audioTransceiver = transceivers.find(t => t.kind === 'audio')
 
     // HAP needs an audio codec the camera offers in every Start, even when the audio is not used
@@ -354,7 +482,9 @@ export class WebRTCBridge implements CameraBridge {
     ])
     this.checkOpen()
     this.step = 'viewer answer'
+    this.gatherDeadline = Date.now() + GATHER_TIMEOUT
     await this.withGatherCap(pc.setLocalDescription(answer))
+    await this.waitForCandidates()
     this.checkOpen()
     const sdp = pc.localDescription?.sdp
     this.audio = this.convertAudio || Boolean(this.opusForwarder)
@@ -413,12 +543,35 @@ export class WebRTCBridge implements CameraBridge {
       await Promise.race([
         gathering,
         new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, GATHER_TIMEOUT)
+          timer = setTimeout(resolve, Math.max(0, this.gatherDeadline - Date.now()))
         }),
       ])
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  /** With STUN or TURN servers: waits, within the gathering budget, for the candidate they provide */
+  private async waitForCandidates(): Promise<void> {
+    const pc = this.pc
+    if (!pc || !this.wantedCandidate || !this.candidateArrived || pc.iceGatheringState === 'complete') {
+      return
+    }
+    await this.withGatherCap(Promise.race([
+      this.candidateArrived.then(() => new Promise(resolve => setTimeout(resolve, CANDIDATE_GRACE))),
+      new Promise<void>((resolve) => {
+        pc.iceGatheringStateChange.subscribe(state => state === 'complete' && resolve())
+      }),
+    ]))
+  }
+
+  /** The viewer asks for a keyframe: the camera is asked for one, and a viewer that asks nonstop is watched */
+  private viewerKeyframeRequest(pli: boolean): void {
+    if (pli) {
+      this.counts.viewerKeyframeRequests++
+      this.decodeWatch?.noteRequest()
+    }
+    this.requestKeyframe()
   }
 
   private async startCamera(): Promise<void> {
@@ -433,7 +586,14 @@ export class WebRTCBridge implements CameraBridge {
       this.checkOpen()
     }
     this.socket = socket
-    growReceiveBuffer(socket)
+    this.receiveBuffer = growReceiveBuffer(socket)
+    if (this.options.decodeTimeout) {
+      this.dropsAtStart = receiveBufferDrops()
+      if (this.receiveBuffer < SMALL_BUFFER && !warnedSmallBuffer) {
+        warnedSmallBuffer = true
+        this.options.warn?.(`this host limits the UDP receive buffer for camera video to ${Math.round(this.receiveBuffer / 1024)} KB, so a camera that sends large keyframes, or runs on this host, may not show. Raise net.core.rmem_max.`)
+      }
+    }
     const key = crypto.randomBytes(16)
     const salt = crypto.randomBytes(14)
     const port = socket.address().port
@@ -507,8 +667,11 @@ export class WebRTCBridge implements CameraBridge {
     if (this.convertVideo) {
       const converter = new HevcToH264(info, { spawn, debug, warn })
       this.videoConverter = converter
-      await converter.prepare()
+      const encoder = await converter.prepare()
       this.checkOpen()
+      if (this.options.preferSmallVideo && prefersSmallTier(encoder)) {
+        Object.assign(this.video, smallVideo(this.video))
+      }
       converter.start({
         payloadType: this.video.payloadType ?? 99,
         bitrate: this.video.bitrate ?? 1500,
@@ -618,10 +781,29 @@ export class WebRTCBridge implements CameraBridge {
       if (!plain) {
         return
       }
-      this.lastSequence = plain.readUInt16BE(2)
+      const sequence = plain.readUInt16BE(2)
+      const step = this.lastSequence === undefined
+        ? 1
+        : (sequence - this.lastSequence) & 0xFFFF
+      if (step > 0 && step < 0x8000) { // late, reordered packets are not gaps
+        this.counts.packetsLost += step - 1
+      }
+      this.lastSequence = sequence
       if (this.videoConverter) {
         this.videoConverter.write(plain) // the converter's output marks the video as alive
         return
+      }
+      // A camera's H.264 passes through, unless it is beyond what the viewer decodes: UniFi Protect, for one, may serve
+      // 2560x1440 (level 5.x) whatever size was asked. Its first SPS says.
+      if (this.options.maxH264Level !== undefined && !this.videoChecked && this.video.codec !== 'h265') {
+        const info = h264StreamInfo(plain)
+        if (info) {
+          this.videoChecked = true
+          if (info.level > this.options.maxH264Level) {
+            void this.convertOversized(info.level, plain[1] & 0x7F)
+            return
+          }
+        }
       }
       const packets = this.video.codec !== 'h265'
         ? this.h264Fix.process(plain)
@@ -693,9 +875,12 @@ export class WebRTCBridge implements CameraBridge {
       this.videoSeen = true
       this.options.debug?.(`${this.elapsed()} first video packet (${rtp.length} bytes)`)
     }
-    if (!this.keyframeSeen && isH264Keyframe(rtp)) {
-      this.keyframeSeen = true
-      this.options.debug?.(`${this.elapsed()} first keyframe`)
+    if (isH264Keyframe(rtp)) {
+      this.counts.keyframes++
+      if (!this.keyframeSeen) {
+        this.keyframeSeen = true
+        this.options.debug?.(`${this.elapsed()} first keyframe`)
+      }
     }
   }
 
@@ -738,9 +923,87 @@ export class WebRTCBridge implements CameraBridge {
    * leave the viewer with a frozen picture.
    */
   private checkVideo(): void {
-    if (!this.closed && Date.now() - this.lastVideoAt >= this.mediaTimeout) {
-      clearInterval(this.watchdog)
-      this.emitState('stalled')
+    if (this.closed) {
+      return
+    }
+    const silent = Date.now() - this.lastVideoAt
+    if (silent >= this.mediaTimeout) {
+      this.stall(`no video from the camera for ${Math.round(silent / 1000)} s`, 'the camera stopped streaming')
+      return
+    }
+    this.checkDecoding()
+  }
+
+  /** Ends the view as 'stalled', saying why */
+  private stall(what: string, why: string): void {
+    clearInterval(this.watchdog)
+    this.options.onStall?.(what, why)
+    this.emitState('stalled')
+  }
+
+  /**
+   * A viewer asks for a keyframe when it can not decode; a passed-through camera can only be asked for one, and may
+   * not send it. Asking nonstop means none is getting through: the view would stay blank.
+   */
+  private checkDecoding(): void {
+    if (!this.decodeWatch || this.videoConverter) { // a converter makes a keyframe when it is asked
+      return
+    }
+    const now = receiveBufferDrops()
+    const drops = now !== null && this.dropsAtStart !== null
+      ? now - this.dropsAtStart
+      : 0
+    const lost = this.counts.packetsLost
+    const bufferFull = drops > 0 && lost > 0
+    const run = this.decodeWatch.stalledFor(Date.now(), bufferFull)
+    if (run === undefined) {
+      return
+    }
+    const received = this.counts.videoPackets
+    const losses = `${lost} of ${received + lost} camera packets lost on arrival${drops > 0
+      ? `; this host dropped ${drops} UDP packets for full receive buffers`
+      : ''}`
+    let why = 'the camera\'s video reached this machine intact, but the viewer could not decode it: its format, or the network path to the viewer'
+    if (bufferFull) {
+      why = `the camera's keyframes are lost before they reach this plugin: its ${Math.round(this.receiveBuffer / 1024)} KB UDP receive buffer is too small; raise net.core.rmem_max and net.core.rmem_default`
+    } else if (lost > 0) {
+      why = 'the camera\'s video is reaching this machine with gaps: check the network between this Homebridge and the camera\'s'
+    }
+    this.stall(`the viewer could not decode the video for ${Math.round(run / 1000)} s (${losses})`, why)
+  }
+
+  /** Switches a camera's H.264 to being converted down to the size asked, for a stream the viewer can not decode */
+  private async convertOversized(level: number, payloadType: number): Promise<void> {
+    const { debug, warn, spawn, info } = this.options
+    try {
+      const ffmpeg = this.ffmpegInfo ?? await (this.options.ffmpeg ?? findFfmpeg)().catch(() => null)
+      if (!canConvertVideo(ffmpeg) || !ffmpeg) {
+        throw new Error('no ffmpeg with an H.264 encoder found')
+      }
+      this.ffmpegInfo = ffmpeg
+      const videoConverter = new HevcToH264(ffmpeg, { spawn, debug, warn })
+      this.videoConverter = videoConverter // from now on the camera's packets go to it
+      const encoder = await videoConverter.prepare()
+      this.checkOpen()
+      const small = this.options.preferSmallVideo && prefersSmallTier(encoder)
+      const size = small
+        ? smallVideo(this.video)
+        : this.video
+      info?.(`the camera streams H.264 level ${level / 10}, above the level ${(this.options.maxH264Level ?? 0) / 10} the viewer can show; converting to ${size.width}x${size.height}`)
+      videoConverter.start({
+        inputCodec: 'H264',
+        payloadType,
+        bitrate: size.bitrate ?? 1500,
+        fps: this.video.fps ?? 30,
+        scale: { width: size.width ?? 1280, height: size.height ?? 720 },
+        onRtp: (packet) => {
+          this.noteVideo(packet)
+          this.writeTrack(this.track, packet)
+        },
+      })
+      this.transcoded = true
+    } catch (e) {
+      debug?.(`converting oversized video failed: ${(e as Error).message}`)
     }
   }
 

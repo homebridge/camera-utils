@@ -31,11 +31,21 @@ export interface RtpTransceiver {
     replaceTrack: (track: MediaStreamTrack | null) => Promise<void>
     onPictureLossIndication: WeriftEvent<[]>
     onFullIntraRequest: WeriftEvent<[unknown]>
+    onGenericNack: WeriftEvent<[{ lost: number[] }]>
   }
   setDirection: (direction: 'sendonly' | 'recvonly' | 'sendrecv' | 'inactive') => void
 }
 
+export interface IceCandidatePair {
+  local: { type: string, address: string, port: number }
+  remote: { type: string, address: string, port: number }
+}
+
 export interface RTCPeerConnection {
+  iceGatheringState: string
+  iceGatheringStateChange: WeriftEvent<[string]>
+  onIceCandidate: WeriftEvent<[{ candidate: string } | undefined]>
+  iceTransports: Array<{ getSelectedCandidatePair: () => IceCandidatePair | undefined }>
   connectionStateChange: WeriftEvent<[string]>
   localDescription?: { sdp: string }
   setRemoteDescription: (description: { type: 'offer' | 'answer', sdp: string }) => Promise<unknown>

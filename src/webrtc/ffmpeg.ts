@@ -286,6 +286,11 @@ export function findVideoEncoder(info: FfmpegInfo, spawnFn: Spawn = spawn): Prom
   return videoEncoder
 }
 
+/** Weak hardware converting video in software is better asked for the camera's small tier */
+export function prefersSmallTier(encoder: VideoEncoder, arch = process.arch): boolean {
+  return !encoder.hardware && (arch === 'arm64' || arch === 'arm')
+}
+
 const isRtcp = (msg: Buffer): boolean => msg.length > 1 && msg[1] >= 192 && msg[1] <= 223
 
 export interface ConverterOptions {
@@ -458,6 +463,10 @@ export class AacEldToOpus extends Converter {
 }
 
 export interface HevcStartOptions {
+  /** The codec the camera sends: H.265 when not named. H.264 converts a stream that is too large for the viewer to decode. */
+  inputCodec?: 'H265' | 'H264'
+  /** Fit the video within this size, keeping its aspect ratio */
+  scale?: { width: number, height: number }
   /** The camera's HEVC payload type */
   payloadType: number
   /** H.264 bitrate, kbps */
@@ -521,7 +530,7 @@ export class HevcToH264 extends Converter {
     if (!options || !output || this.stopped) {
       return
     }
-    const { payloadType, bitrate, fps } = options
+    const { payloadType, bitrate, fps, inputCodec = 'H265', scale } = options
     const encoder = this.encoder ?? LIBX264
     const outPort = output.address().port
     const args = [
@@ -545,6 +554,10 @@ export class HevcToH264 extends Converter {
       '-an',
       '-pix_fmt',
       'yuv420p',
+      // fit within the size asked, keeping the aspect ratio and even dimensions
+      ...(scale
+        ? ['-vf', `scale=${scale.width}:${scale.height}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`]
+        : []),
       '-c:v',
       encoder.name,
       ...encoder.args,
@@ -571,7 +584,10 @@ export class HevcToH264 extends Converter {
       'c=IN IP4 127.0.0.1',
       't=0 0',
       `m=video ${this.inPort} RTP/AVP ${payloadType}`,
-      `a=rtpmap:${payloadType} H265/90000`,
+      `a=rtpmap:${payloadType} ${inputCodec}/90000`,
+      ...(inputCodec === 'H264'
+        ? [`a=fmtp:${payloadType} packetization-mode=1`]
+        : []),
       '',
     ].join('\n')
     this.debug(`starting video converter ${this.info.path} (${encoder.name}) ${this.inPort} -> ${outPort} ${bitrate}k`)
