@@ -68,7 +68,7 @@
     "ffmpeg-for-homebridge": "^2.2.2",
     "pick-port": "^2.2.1",
     "rxjs": "^7.8.2",
-    "systeminformation": "^5.33.31"
+    "systeminformation": "^6.0.0"
   },
   "files": [
     "dist"
@@ -77,12 +77,12 @@
     "@antfu/eslint-config": "^10.0.0",
     "@types/debug": "^4.1.13",
     "@types/fs-extra": "^11.0.4",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/semver": "^7.8.0",
     "@types/source-map-support": "^0.5.10",
     "@vitest/coverage-v8": "^5.1.2",
     "dotenv": "^18.0.10",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-format": "^2.0.1",
     "nodemon": "^3.1.14",
     "rimraf": "^6.1.4",
@@ -90,12 +90,12 @@
     "ts-node": "^10.9.2",
     "typedoc": "^0.28.20",
     "typescript": "^6.0.3",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2",
-    "werift": "0.29.2"
+    "werift": "0.29.4"
   },
   "peerDependencies": {
-    "werift": "0.29.2"
+    "werift": "0.29.4"
   },
   "peerDependenciesMeta": {
     "werift": {

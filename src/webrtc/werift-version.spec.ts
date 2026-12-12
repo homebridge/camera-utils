@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
  * never an automated bump (Dependabot, Renovate, `npm update`). If this test fails, either revert the bump or
  * test the new version against a real camera and update PINNED_WERIFT here and in package.json.
  */
-const PINNED_WERIFT = '0.29.2'
+const PINNED_WERIFT = '0.29.4'
 
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
 

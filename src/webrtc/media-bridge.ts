@@ -13,9 +13,9 @@
 import type { Buffer } from 'node:buffer'
 import type dgram from 'node:dgram'
 
+import type { MediaStreamTrack, RTCIceCandidate, RTCPeerConnection, SrtcpSession, SrtpSession } from 'werift'
 import type { FfmpegProvider, Spawn } from './ffmpeg.js'
 import type { AudioCodecName, CameraEndpoint, StreamTarget, VideoCodecName, VideoParameters } from './hap-stream.js'
-import type { MediaStreamTrack, RTCPeerConnection, SrtcpSession, SrtpSession, Werift } from './werift-types.js'
 
 import crypto from 'node:crypto'
 
@@ -194,13 +194,14 @@ function isH264Keyframe(rtp: Buffer): boolean {
   return false
 }
 
-const WERIFT = 'werift' // not a literal in `import()`: see werift-types.ts
-
 let warnedSmallBuffer = false
+
+/** The optional peer dependency, loaded on first use so the rest of the package works without it */
+type Werift = typeof import('werift')
 
 let werift: Promise<Werift> | undefined
 function loadWerift(): Promise<Werift> {
-  werift ??= import(WERIFT) as Promise<Werift>
+  werift ??= import('werift')
   return werift
 }
 
@@ -387,7 +388,7 @@ export class WebRTCBridge implements CameraBridge {
   /** The candidate pair ICE chose: which address media goes from, and to where */
   private logRoute(): void {
     const pair = this.pc?.iceTransports.map(t => t.getSelectedCandidatePair()).find(Boolean)
-    const describe = (c: { type: string, address: string, port: number }) => `${c.type} ${c.address}:${c.port}`
+    const describe = (c: RTCIceCandidate) => `${c.type ?? 'unknown'} ${c.address ?? '?'}:${c.port ?? '?'}`
     this.options.debug?.(`route ${pair
       ? `${describe(pair.local)} -> ${describe(pair.remote)}`
       : 'none selected'}`)
