@@ -7,7 +7,7 @@ import { Buffer } from 'node:buffer'
 import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 import { describe, expect, it } from 'vitest'
-import { RTCPeerConnection, RTCRtpCodecParameters, RtpHeader, SrtpSession } from 'werift'
+import { RTCPeerConnection, RTCRtpCodecParameters, RtpHeader, SrtcpSession, SrtpSession } from 'werift'
 import { canConvertVideo, findFfmpeg } from './ffmpeg.js'
 import { WebRTCBridge } from './media-bridge.js'
 
@@ -17,15 +17,21 @@ interface FakeCamera extends CameraStreamLike {
   timer?: ReturnType<typeof setInterval>
   socket?: dgram.Socket
   stopCamera: () => void
+  /** Our RTCP packets that decrypted under the key the camera answered */
+  rtcpReceived: number
 }
 
-/** A classic camera: sends under the key it was given; `sps` puts an SPS (profile, level) ahead of each keyframe */
-function fakeCamera({ sps, loseKeyframes = false }: { sps?: { profile: number, level: number }, loseKeyframes?: boolean } = {}): FakeCamera {
+/**
+ * A classic camera: answers with a key of its own, and sends under the key it was given, or under its own with
+ * `ownKey` (as homebridge-ring-secure-video does); `sps` puts an SPS (profile, level) ahead of each keyframe
+ */
+function fakeCamera({ sps, loseKeyframes = false, ownKey: sendsUnderOwnKey = false }: { sps?: { profile: number, level: number }, loseKeyframes?: boolean, ownKey?: boolean } = {}): FakeCamera {
   const ownKey = crypto.randomBytes(16)
   const ownSalt = crypto.randomBytes(14)
   let target: { address: string, videoPort: number } | undefined
   let srtp: SrtpSession | undefined
   const camera: FakeCamera = {
+    rtcpReceived: 0,
     host: '127.0.0.1',
     name: 'Driveway',
     audioCodecs: async () => [
@@ -43,11 +49,22 @@ function fakeCamera({ sps, loseKeyframes = false }: { sps?: { profile: number, l
         remoteMasterSalt: s,
       })
       srtp = new SrtpSession({
-        keys: both(srtpKey, srtpSalt),
+        keys: sendsUnderOwnKey
+          ? both(ownKey, ownSalt)
+          : both(srtpKey, srtpSalt),
+        profile: 1,
+      })
+      const srtcp = new SrtcpSession({
+        keys: both(ownKey, ownSalt),
         profile: 1,
       })
       camera.socket = dgram.createSocket('udp4')
-      camera.socket.on('message', () => {})
+      camera.socket.on('message', (msg) => {
+        try {
+          srtcp.decrypt(msg)
+          camera.rtcpReceived++
+        } catch { /* RTCP under another key */ }
+      })
       camera.socket.bind(0, '127.0.0.1', () => resolve({
         address: '127.0.0.1',
         videoPort: (camera.socket as dgram.Socket).address().port,
@@ -247,5 +264,27 @@ describe('a camera whose H.264 level is above maxH264Level', () => {
       sps: { profile: 100, level: 51 },
     }), { maxH264Level: 41 }, async () => wait(1500))
     expect(result.infos).toEqual(['the camera streams H.264 level 5.1, above the level 4.1 the viewer can show; converting to 1280x720'])
+  }, 15_000)
+})
+
+describe('a classic camera that sends under the key it answered', () => {
+  it('plays the camera\'s video', async () => {
+    const result = await view(fakeCamera({ ownKey: true }), {}, async () => wait(1200))
+    expect(result.stats.decryptFailures).toBe(0)
+    expect(result.received.packets).toBeGreaterThan(5)
+  }, 15_000)
+
+  it('sends our RTCP under the camera\'s key, which it decrypts with', async () => {
+    const camera = fakeCamera({ ownKey: true })
+    await view(camera, {}, async () => wait(1200))
+    expect(camera.rtcpReceived).toBeGreaterThan(0)
+  }, 15_000)
+})
+
+describe('a classic camera that sends under the key it was given', () => {
+  it('plays the camera\'s video, though it answered with another key', async () => {
+    const result = await view(fakeCamera(), {}, async () => wait(1200))
+    expect(result.stats.decryptFailures).toBe(0)
+    expect(result.received.packets).toBeGreaterThan(5)
   }, 15_000)
 })

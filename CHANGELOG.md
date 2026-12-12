@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file. See [standa
 * `reservePorts`: return an empty array when `count` is 0, instead of one port
 * `ReturnAudioTranscoder.start()`: later calls return the first call's result, instead of writing the SDP and adding a message handler again
 * WebRTC: use the Opus rate an iOS 27 camera really sends, fixing choppy audio and video stutter (#676) (@NorthernMan54)
+* WebRTC: play cameras that send video under their own SRTP key
 
 ### Other Changes
 

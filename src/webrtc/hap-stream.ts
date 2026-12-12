@@ -98,8 +98,8 @@ export class HapCameraStream extends HapConnection {
   public ssrc = 0
   public audioSsrc = 0
   /**
-   * Whether the camera sends its media under the key it answers Setup Endpoints with, and takes our RTCP under ours.
-   * A classic camera is the other way round; an iOS 27 camera does this.
+   * Whether the camera sends its media under the key it answers Setup Endpoints with, and takes our RTCP under ours;
+   * an iOS 27 camera does this. A classic camera takes our RTCP under its key, and sends under ours or its own.
    */
   public readonly encryptsWithOwnKey: boolean = false
   /** The SSRC our RTCP is sent from, when the camera was told it; otherwise the bridge picks one */

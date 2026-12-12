@@ -63,7 +63,10 @@ export interface CameraStreamLike {
   start: (parameters?: VideoParameters) => Promise<void>
   /** The video codecs the camera offers; absent or empty is taken as H.264 */
   videoCodecs?: () => Promise<VideoCodecName[]>
-  /** True when the camera sends under the key it answered and takes our RTCP under ours (an iOS 27 camera) */
+  /**
+   * True when the camera sends under the key it answered and takes our RTCP under ours (an iOS 27 camera). Otherwise
+   * our RTCP goes under the camera's key, and its media is decrypted under ours or its own, whichever authenticates.
+   */
   encryptsWithOwnKey?: boolean
   /** The SSRC to send our RTCP from, when the camera was told one */
   videoSsrcOurs?: number
@@ -205,6 +208,35 @@ function loadWerift(): Promise<Werift> {
   return werift
 }
 
+/**
+ * The key a camera's media decrypts under. A classic camera may send under the key we gave it, or under the one it
+ * answered (homebridge-ring-secure-video does), so each is tried until a packet authenticates, and that one is kept.
+ * A packet that fails leaves a session as it was, so trying one costs nothing.
+ */
+class CameraKeys {
+  private found = false
+
+  constructor(private sessions: Array<{ session: SrtpSession, whose: string }>, private readonly onFound: (whose: string) => void) {}
+
+  decrypt(msg: Buffer): Buffer {
+    let failure: unknown
+    for (const candidate of this.sessions) {
+      try {
+        const plain = candidate.session.decrypt(msg)
+        if (!this.found) {
+          this.found = true
+          this.sessions = [candidate]
+          this.onFound(candidate.whose)
+        }
+        return plain
+      } catch (e) {
+        failure ??= e
+      }
+    }
+    throw failure
+  }
+}
+
 export class WebRTCBridge implements CameraBridge {
   private readonly stateListeners: Array<(state: ConnectionState) => void> = []
   private readonly mediaTimeout: number
@@ -214,9 +246,9 @@ export class WebRTCBridge implements CameraBridge {
   private audioTrack?: MediaStreamTrack
   private socket?: dgram.Socket
   private camera?: CameraEndpoint
-  private srtp?: SrtpSession
+  private srtp?: CameraKeys
   private srtcp?: SrtcpSession
-  private audioSrtp?: SrtpSession
+  private audioSrtp?: CameraKeys
   private audioConverter?: AacEldToOpus
   private videoConverter?: HevcToH264
   private ffmpegInfo: Awaited<ReturnType<FfmpegProvider>> = null
@@ -615,26 +647,48 @@ export class WebRTCBridge implements CameraBridge {
     this.camera = camera
     await this.startConverters()
 
-    // A classic camera encrypts with the key we sent, and takes our RTCP under the key it answered.
-    // An iOS 27 camera is the other way round.
-    const keysFor = (theirKey: Buffer, theirSalt: Buffer) => stream.encryptsWithOwnKey
-      ? {
+    // A classic camera takes our RTCP under the key it answered, and sends its media under the key we sent, or under
+    // the one it answered (homebridge-ring-secure-video makes its own); the first packet that authenticates says which.
+    // An iOS 27 camera sends under the key it answered, and takes our RTCP under ours.
+    const decryptFor = (kind: string, theirKey: Buffer, theirSalt: Buffer) => {
+      const session = (remoteKey: Buffer, remoteSalt: Buffer) => new SrtpSession({
+        keys: {
           localMasterKey: key,
           localMasterSalt: salt,
-          remoteMasterKey: theirKey,
-          remoteMasterSalt: theirSalt,
-        }
-      : {
-          localMasterKey: theirKey,
-          localMasterSalt: theirSalt,
-          remoteMasterKey: key,
-          remoteMasterSalt: salt,
-        }
-    const keys = keysFor(camera.srtpKey, camera.srtpSalt)
-    const audioKeys = keysFor(camera.audioSrtpKey, camera.audioSrtpSalt)
-    this.srtp = new SrtpSession({ keys, profile: 1 })
-    this.srtcp = new SrtcpSession({ keys, profile: 1 })
-    this.audioSrtp = new SrtpSession({ keys: audioKeys, profile: 1 })
+          remoteMasterKey: remoteKey,
+          remoteMasterSalt: remoteSalt,
+        },
+        profile: 1,
+      })
+      const same = theirKey.equals(key) && theirSalt.equals(salt)
+      const sessions = [
+        {
+          session: session(theirKey, theirSalt),
+          whose: same ? 'the key we sent, which it answered' : 'the camera\'s own key',
+        },
+      ]
+      if (!stream.encryptsWithOwnKey && !same) {
+        sessions.push({
+          session: session(key, salt),
+          whose: 'the key we sent',
+        })
+      }
+      return new CameraKeys(sessions, whose => this.options.debug?.(`${this.elapsed()} ${kind} from the camera decrypts under ${whose}`))
+    }
+    this.srtp = decryptFor('video', camera.srtpKey, camera.srtpSalt)
+    this.audioSrtp = decryptFor('audio', camera.audioSrtpKey, camera.audioSrtpSalt)
+    const rtcpKey = stream.encryptsWithOwnKey
+      ? { key, salt }
+      : { key: camera.srtpKey, salt: camera.srtpSalt }
+    this.srtcp = new SrtcpSession({
+      keys: {
+        localMasterKey: rtcpKey.key,
+        localMasterSalt: rtcpKey.salt,
+        remoteMasterKey: camera.srtpKey,
+        remoteMasterSalt: camera.srtpSalt,
+      },
+      profile: 1,
+    })
     socket.on('message', msg => this.onCameraPacket(msg))
     socket.on('error', err => this.options.debug?.(`camera socket error ${err.message}`))
 
@@ -830,9 +884,9 @@ export class WebRTCBridge implements CameraBridge {
   }
 
   /** Decrypts a camera packet. A packet that fails SRTP authentication is dropped, and counted; one warning per 10 s. */
-  private decryptWith(session: SrtpSession, msg: Buffer, kind: string): Buffer | undefined {
+  private decryptWith(keys: CameraKeys, msg: Buffer, kind: string): Buffer | undefined {
     try {
-      return session.decrypt(msg)
+      return keys.decrypt(msg)
     } catch (e) {
       this.counts.decryptFailures++
       const now = Date.now()
