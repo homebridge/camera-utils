@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
-## v4.0.0 (pending)
+## v4.0.0 (2026-12-16)
 
 ### Breaking Changes
 
