@@ -44,7 +44,9 @@ export class FfmpegProcess {
     const { logger, logLabel } = options
     const logError = logger?.error || noop
     const logInfo = logger?.info || noop
-    const logPrefix = logLabel ? `${logLabel}: ` : ''
+    const logPrefix = logLabel
+      ? `${logLabel}: `
+      : ''
 
     if (options.stdoutCallback && this.ff.stdout) {
       const { stdoutCallback } = options
@@ -66,6 +68,10 @@ export class FfmpegProcess {
       if (!error.message.includes('EPIPE')) {
         logError(logPrefix + error.message)
       }
+    })
+
+    this.ff.on('error', (error) => {
+      logError(`${logPrefix}ffmpeg process error: ${error.message}`)
     })
 
     this.ff.on('exit', (code, signal) => {

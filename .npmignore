@@ -6,8 +6,6 @@ node_modules
 .DS_Store
 .editorconfig
 .env
-.eslintrc.json
 .prettierrc
-jest.config.js
 tsconfig.json
 coverage

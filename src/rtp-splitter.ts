@@ -1,7 +1,7 @@
 import type { Buffer } from 'node:buffer'
 import type { RemoteInfo } from 'node:dgram'
 import { createSocket } from 'node:dgram'
-import { fromEvent, merge, ReplaySubject } from 'rxjs'
+import { fromEvent, ReplaySubject } from 'rxjs'
 import { map, share, takeUntil } from 'rxjs/operators'
 import { bindToPort } from './ports.js'
 import { getPayloadType, isRtpMessagePayloadType } from './rtp.js'
@@ -49,10 +49,17 @@ export class RtpSplitter {
       this.addMessageHandler(messageHandler)
     }
 
-    merge(fromEvent(this.socket, 'close'), fromEvent(this.socket, 'error'))
+    fromEvent(this.socket, 'close')
       .pipe(takeUntil(this.onClose))
       .subscribe(() => {
         this.cleanUp()
+      })
+
+    fromEvent(this.socket, 'error')
+      .pipe(takeUntil(this.onClose))
+      .subscribe(() => {
+        // close the socket so the UDP handle is not leaked
+        this.close()
       })
   }
 

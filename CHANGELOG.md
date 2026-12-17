@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## v4.0.0 (2026-12-16)
+
+### Breaking Changes
+
+* require Node.js 22 or later (`engines` field added; several dependencies now require Node 22)
+* add a package `exports` map (`.`, `./dist/*` and `./package.json` remain importable)
+
+### Features
+
+* add the WebRTC camera bridge as `@homebridge/camera-utils/webrtc`, moved from the Homebridge UI so the UI, Alexa and Google Smart Home plugins share one version; needs the optional peer dependency `werift` (#674) (@NorthernMan54)
+* WebRTC: options for a viewer that is not on the local network (`iceServers`, `iceInterface`), plus `decodeTimeout`, `maxH264Level`, `preferSmallVideo`, `onStall`, `info` and more `BridgeStats` (#675) (@NorthernMan54)
+
+### Bug Fixes
+
+* `FfmpegProcess`: handle the child process `error` event, so a missing ffmpeg binary no longer crashes the host
+* `RtpSplitter`: close the UDP socket when it emits an error, instead of leaking the handle
+* `bindToPort`: remove the error listener once the bind finishes
+* `srtp`: use `Buffer.subarray` in place of the deprecated `Buffer.slice`
+* `reservePorts`: return an empty array when `count` is 0, instead of one port
+* `ReturnAudioTranscoder.start()`: later calls return the first call's result, instead of writing the SDP and adding a message handler again
+* WebRTC: use the Opus rate an iOS 27 camera really sends, fixing choppy audio and video stutter (#676) (@NorthernMan54)
+* WebRTC: play cameras that send video under their own SRTP key
+
+### Other Changes
+
+* update dependencies (execa 10, systeminformation 6, ffmpeg-for-homebridge 2.2.2, TypeScript 6, ESLint 10, @antfu/eslint-config 10, Vitest 5, Vite 8, typedoc 0.28)
+* add a `types` field to package.json
+* remove the leftover Jest ESLint config from `test/`, so test files are linted again
+* remove stale entries from `.npmignore`
+* expand the test suite from 11 to 54 tests (about 92% line coverage)
+* CI: align workflows with homebridge/ciao: one release workflow for latest, beta and alpha releases, publishing to npm with OIDC trusted publishing and provenance
+* CI: GitHub pre-releases now include release notes built from the commits and the pending changelog section, using the shared script from homebridge/.github
+* CI: add the docs check to the build, plus PR labeling and a check that PRs target a beta branch
+* WebRTC: move to werift 0.29.4 and use its own type declarations, in place of the local stand-in types
+
 ### [3.0.0](https://github.com/homebridge/camera-utils/compare/v2.2.7...v3.0.0) (2024-11-03)
 
 ### Major Changes

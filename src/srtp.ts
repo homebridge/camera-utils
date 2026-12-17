@@ -15,8 +15,8 @@ export function decodeSrtpOptions(encodedOptions: string): SrtpOptions {
   const crypto = Buffer.from(encodedOptions, 'base64')
 
   return {
-    srtpKey: crypto.slice(0, 16),
-    srtpSalt: crypto.slice(16, 30),
+    srtpKey: crypto.subarray(0, 16),
+    srtpSalt: crypto.subarray(16, 30),
   }
 }
 
