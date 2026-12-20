@@ -118,3 +118,36 @@ describe('webRTCBridge audio sample rate', () => {
     expect(await startedAudio([48])).toEqual({ codec: 'opus', sampleRate: 48 })
   })
 })
+
+describe('webRTCBridge converted video', () => {
+  const rtp = (seq: number, ts: number, payload: number[], marker = false) => {
+    const header = Buffer.alloc(12)
+    header[0] = 0x80
+    header[1] = (marker ? 0x80 : 0) | 96
+    header.writeUInt16BE(seq, 2)
+    header.writeUInt32BE(ts, 4)
+    header.writeUInt32BE(1, 8)
+    return Buffer.concat([
+      header,
+      Buffer.from(payload),
+    ])
+  }
+  const sps = [0x67, 0x42, 0x00, 0x1F]
+  const pps = [0x68, 0xCE, 0x3C, 0x80]
+  const idr = [0x65, 0x88, 0x84, 0x00]
+  const nalType = (p: Buffer) => p[12] & 0x1F
+
+  it('is held until the viewer connects, from the latest keyframe, with its SPS and PPS before each keyframe', () => {
+    const bridge = new WebRTCBridge({ sessionId: 'converted', stream })
+    const internals = bridge as unknown as { onConvertedVideo: (p: Buffer) => void, held: Buffer[] }
+    // an encoder that sends SPS and PPS with its first keyframe only
+    internals.onConvertedVideo(rtp(1, 1000, sps))
+    internals.onConvertedVideo(rtp(2, 1000, pps))
+    internals.onConvertedVideo(rtp(3, 1000, idr, true))
+    internals.onConvertedVideo(rtp(4, 4000, [0x41, 0x9A, 0x02, 0x00], true))
+    internals.onConvertedVideo(rtp(5, 7000, idr, true))
+    // the second keyframe, with the SPS and PPS put back in front of it in a STAP-A
+    expect(internals.held.map(nalType)).toEqual([24, 5])
+    void bridge.close()
+  })
+})

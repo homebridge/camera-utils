@@ -24,6 +24,7 @@ All notable changes to this project will be documented in this file. See [standa
 * `ReturnAudioTranscoder.start()`: later calls return the first call's result, instead of writing the SDP and adding a message handler again
 * WebRTC: use the Opus rate an iOS 27 camera really sends, fixing choppy audio and video stutter (#676) (@NorthernMan54)
 * WebRTC: play cameras that send video under their own SRTP key
+* WebRTC: convert video the Raspberry Pi's hardware encoder can play: Constrained Baseline, widths rounded to a multiple of 64 (other widths came out garbled), a camera's larger-than-asked stream (2592x1944) scaled down, SPS/PPS repeated with each keyframe, and the video held until the viewer connects; a portrait camera (a doorbell) now gets the tier that fits the size asked turned on its side, not its smallest
 
 ### Other Changes
 
