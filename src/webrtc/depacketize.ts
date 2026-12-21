@@ -16,6 +16,8 @@ import { codecString } from './codec-string.js'
 const START_CODE = Buffer.from([0, 0, 0, 1])
 /** A frame larger than this is dropped: a camera that never ends one must not use up the memory */
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024
+/** The parameter sets kept of each type: a stream may use several (PPS ids), and a camera may change them */
+const KEPT_SETS = 4
 
 const H264 = {
   IDR: 5,
@@ -116,8 +118,8 @@ export class Depacketizer {
   /** The NAL unit being put together from fragments */
   private fragment?: Buffer[]
   private waiting = true
-  /** The latest parameter sets, by NAL type */
-  private readonly parameterSets = new Map<number, Buffer>()
+  /** The latest distinct parameter sets of each NAL type, the newest last */
+  private readonly parameterSets = new Map<number, Buffer[]>()
   private readonly counts: DepacketizerStats = { packetsLost: 0, framesBroken: 0, framesSkipped: 0 }
 
   constructor(public readonly codec: VideoCodecName) {
@@ -264,6 +266,27 @@ export class Depacketizer {
       : type === H264.SPS || type === H264.PPS
   }
 
+  /**
+   * Whether a slice is the first of its picture: H.264's first_mb_in_slice is 0 (a single 1 bit), H.265's
+   * first_slice_segment_in_pic_flag is set. A frame that does not start with one lost its start.
+   */
+  private startsPicture(nal: Buffer, type: number): boolean {
+    if (this.hevc) {
+      return nal.length > 2 && (nal[2] & 0x80) !== 0
+    }
+    if (type !== 1 && type !== 5) {
+      return true // data partitions, which a HAP camera does not send: not checked
+    }
+    return nal.length > 1 && (nal[1] & 0x80) !== 0
+  }
+
+  /** Keeps a parameter set, newest last, without repeats */
+  private keepParameterSet(type: number, nal: Buffer): void {
+    const kept = (this.parameterSets.get(type) ?? []).filter(set => !set.equals(nal))
+    kept.push(Buffer.from(nal))
+    this.parameterSets.set(type, kept.slice(-KEPT_SETS))
+  }
+
   private isKeyframe(type: number): boolean {
     return this.hevc
       ? type >= H265.IRAP_FIRST && type <= H265.IRAP_LAST
@@ -298,12 +321,19 @@ export class Depacketizer {
     const types = nals.map(nal => this.nalType(nal))
     types.forEach((type, i) => {
       if (this.isParameterSet(type)) {
-        this.parameterSets.set(type, nals[i])
+        this.keepParameterSet(type, nals[i])
       }
     })
     const key = types.some(type => this.isKeyframe(type))
-    if (!key && types.every(type => this.isParameterSet(type) || !this.isPicture(type))) {
+    const first = types.findIndex(type => this.isPicture(type))
+    if (first < 0) {
       return undefined // parameter sets, SEI or delimiters alone: kept for the keyframe they belong to
+    }
+    if (!this.startsPicture(nals[first], types[first])) {
+      // Its first slices were lost, which a loss between two frames does not show: a keyframe would show in part
+      this.counts.framesBroken++
+      this.waiting = true
+      return undefined
     }
     if (!key && this.waiting) {
       this.counts.framesSkipped++
@@ -317,20 +347,23 @@ export class Depacketizer {
         this.waiting = true
         return undefined
       }
-      // Delimiter first, then the parameter sets in order (the frame's own, as they were just kept), then the rest
+      // Delimiter first, then the parameter sets in order, each type the frame's own or else those kept, then the rest
       const delimiter = this.hevc
         ? H265.AUD
         : H264.AUD
+      const own = (type: number) => nals.filter((_, i) => types[i] === type)
       units = [
-        ...nals.filter((_, i) => types[i] === delimiter),
-        ...this.neededSets.map(type => this.parameterSets.get(type) as Buffer),
+        ...own(delimiter),
+        ...this.neededSets.flatMap(type => own(type).length
+          ? own(type)
+          : this.parameterSets.get(type) as Buffer[]),
         ...nals.filter((_, i) => types[i] !== delimiter && !this.isParameterSet(types[i])),
       ]
       this.waiting = false
     }
     const sps = this.parameterSets.get(this.hevc
       ? H265.SPS
-      : H264.SPS)
+      : H264.SPS)?.at(-1)
     return {
       data: Buffer.concat(units.flatMap(nal => [START_CODE, nal])),
       key,

@@ -142,7 +142,7 @@ describe('h.264', () => {
     const p = rtp()
     const big = Buffer.concat([
       Buffer.from([0x65]),
-      Buffer.alloc(3000, 7),
+      Buffer.alloc(3000, 0x87),
     ])
     const fragments = fuA(big, 1000)
     const frames = feed(d, [
@@ -213,7 +213,7 @@ describe('h.264', () => {
     const p = rtp()
     const big = Buffer.concat([
       Buffer.from([0x41]),
-      Buffer.alloc(3000, 7),
+      Buffer.alloc(3000, 0x87),
     ])
     const [first, , last] = fuA(big, 1000)
     const frames = feed(d, [
@@ -250,7 +250,7 @@ describe('h.264', () => {
     const p = rtp()
     const big = Buffer.concat([
       Buffer.from([0x65]),
-      Buffer.alloc(2000, 7),
+      Buffer.alloc(2000, 0x87),
     ])
     const [, end] = fuA(big, 1000)
     expect(feed(d, [
@@ -258,6 +258,49 @@ describe('h.264', () => {
       p(end, 0),
     ])).toEqual([])
     expect(d.stats.framesBroken).toBe(1)
+  })
+
+  it('drops a keyframe whose first slice was lost, though the loss came between two frames', () => {
+    const d = new Depacketizer('h264')
+    const p = rtp()
+    const laterSlice = Buffer.from('65400012345678', 'hex') // an IDR slice that is not its picture's first
+    const frames = feed(d, [
+      p(stapA(SPS_264, PPS_264, IDR_264), 0),
+      p(SLICE_264, 3000),
+      p(laterSlice, 6000, true, { skip: 1 }), // the IDR's first slice was lost
+      p(SLICE_264, 9000),
+      p(IDR_264, 12000),
+    ])
+    expect(frames.map(f => [f.key, f.timestamp])).toEqual([
+      [true, 0],
+      [false, 3000],
+      [true, 12000],
+    ])
+    expect(d.stats.framesBroken).toBe(2)
+  })
+
+  it('keeps a keyframe of several slices whole', () => {
+    const d = new Depacketizer('h264')
+    const p = rtp()
+    const second = Buffer.from('65400012345678', 'hex')
+    const frames = feed(d, [
+      p(stapA(SPS_264, PPS_264), 0, false),
+      p(IDR_264, 0, false),
+      p(second, 0),
+    ])
+    expect(frames[0].data.toString('hex')).toBe(annexB(SPS_264, PPS_264, IDR_264, second))
+  })
+
+  it('keeps every PPS a stream uses, and a keyframe\'s own parameter sets as they are', () => {
+    const d = new Depacketizer('h264')
+    const p = rtp()
+    const pps2 = Buffer.from('68ce3c80', 'hex')
+    const frames = feed(d, [
+      p(stapA(SPS_264, PPS_264, pps2, IDR_264), 0),
+      p(IDR_264, 3000),
+    ])
+    expect(frames[0].data.toString('hex')).toBe(annexB(SPS_264, PPS_264, pps2, IDR_264))
+    expect(frames[1].data.toString('hex')).toBe(annexB(SPS_264, PPS_264, pps2, IDR_264))
   })
 
   it('ignores a duplicate or late packet', () => {
@@ -318,7 +361,7 @@ describe('h.264', () => {
     const p = rtp()
     const big = Buffer.concat([
       Buffer.from([0x41]),
-      Buffer.alloc(MAX_FRAME_BYTES + 1000, 7),
+      Buffer.alloc(MAX_FRAME_BYTES + 1000, 0x87),
     ])
     const fragments = fuA(big, 60_000)
     const frames = feed(d, [
@@ -366,7 +409,7 @@ describe('h.265', () => {
     const p = rtp()
     const big = Buffer.concat([
       CRA_265.subarray(0, 2),
-      Buffer.alloc(2500, 9),
+      Buffer.alloc(2500, 0x89),
     ])
     const fragments = fu265(big, 1000)
     const frames = feed(d, [
@@ -394,7 +437,7 @@ describe('h.265', () => {
     const p = rtp()
     const big = Buffer.concat([
       TRAIL_265.subarray(0, 2),
-      Buffer.alloc(2500, 9),
+      Buffer.alloc(2500, 0x89),
     ])
     const [first, , last] = fu265(big, 1000)
     const frames = feed(d, [
