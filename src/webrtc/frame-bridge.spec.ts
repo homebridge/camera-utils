@@ -15,7 +15,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { RtpHeader, SrtcpSession, SrtpSession } from 'werift'
 import { CameraError } from './errors.js'
-import { findFfmpeg } from './ffmpeg.js'
+import { canConvertAudio, findFfmpeg } from './ffmpeg.js'
 import { FrameBridge } from './frame-bridge.js'
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -315,9 +315,16 @@ async function ffmpegWith(encoder: string): Promise<string | undefined> {
 }
 
 const encoders = { h264: await ffmpegWith('libx264'), h265: await ffmpegWith('libx265') }
+/** An ffmpeg that makes AAC-ELD (libfdk_aac), and can convert it to Opus */
+const aacEld = canConvertAudio(await findFfmpeg().catch(() => null))
+  ? await ffmpegWith('libfdk_aac')
+  : undefined
 
-/** ffmpeg as a camera: a test picture, encoded and sent over SRTP under the key the bridge gave */
-function ffmpegCamera(ffmpeg: string, codec: VideoCodecName): FakeCamera {
+/**
+ * ffmpeg as a camera: a test picture, encoded and sent over SRTP under the key the bridge gave; with `sound`, a tone in
+ * AAC-ELD as a classic HomeKit camera sends it (16 kHz mono, its config F8F0212C00BC00)
+ */
+function ffmpegCamera(ffmpeg: string, codec: VideoCodecName, sound?: 'aac-eld'): FakeCamera {
   let rtcp: dgram.Socket | undefined
   let child: ReturnType<typeof spawn> | undefined
   let target: { address: string, port: number, key: Buffer, salt: Buffer } | undefined
@@ -325,7 +332,14 @@ function ffmpegCamera(ffmpeg: string, codec: VideoCodecName): FakeCamera {
     keyframeRequests: 0,
     host: '127.0.0.1',
     name: 'ffmpeg',
-    audioCodecs: async () => [],
+    audioCodecs: async () => sound
+      ? [
+          {
+            codec: 'aac-eld',
+            sampleRates: [16],
+          },
+        ]
+      : [],
     videoCodecs: async () => [codec],
     setup: ({ address, videoPort, srtpKey, srtpSalt }) => new Promise((resolve) => {
       target = {
@@ -366,17 +380,32 @@ function ffmpegCamera(ffmpeg: string, codec: VideoCodecName): FakeCamera {
             '-g',
             '30',
           ]
+      const srtp = [
+        '-srtp_out_suite',
+        'AES_CM_128_HMAC_SHA1_80',
+        '-srtp_out_params',
+        Buffer.concat([t.key, t.salt]).toString('base64'),
+        `srtp://${t.address}:${t.port}?pkt_size=1200`,
+      ]
+      const input = (source: string) => [
+        '-re',
+        '-t',
+        '3',
+        '-f',
+        'lavfi',
+        '-i',
+        source,
+      ]
       child = spawn(ffmpeg, [
         '-hide_banner',
         '-loglevel',
         'error',
-        '-re',
-        '-f',
-        'lavfi',
-        '-i',
-        'testsrc2=size=640x360:rate=30',
-        '-t',
-        '3',
+        ...input('testsrc2=size=640x360:rate=30'),
+        ...(sound
+          ? input('sine=frequency=440:sample_rate=16000')
+          : []),
+        '-map',
+        '0:v',
         '-pix_fmt',
         'yuv420p',
         ...encode,
@@ -386,11 +415,32 @@ function ffmpegCamera(ffmpeg: string, codec: VideoCodecName): FakeCamera {
         '4242',
         '-f',
         'rtp',
-        '-srtp_out_suite',
-        'AES_CM_128_HMAC_SHA1_80',
-        '-srtp_out_params',
-        Buffer.concat([t.key, t.salt]).toString('base64'),
-        `srtp://${t.address}:${t.port}?pkt_size=1200`,
+        ...srtp,
+        ...(sound
+          ? [
+              '-map',
+              '1:a',
+              '-c:a',
+              'libfdk_aac',
+              '-profile:a',
+              'aac_eld',
+              '-flags',
+              '+global_header',
+              '-ar',
+              '16000',
+              '-ac',
+              '1',
+              '-b:a',
+              '24k',
+              '-payload_type',
+              '110',
+              '-ssrc',
+              '4343',
+              '-f',
+              'rtp',
+              ...srtp,
+            ]
+          : []),
       ], { stdio: 'ignore' })
     },
     goSilent: () => child?.kill(),
@@ -446,5 +496,17 @@ describe.each(['h264', 'h265'] as const)('a camera\'s real %s, from ffmpeg', (co
     const decoded = decode(ffmpeg as string, codec, pictures)
     expect(decoded.errors).toBe('')
     expect(decoded.pictures).toBe(pictures.length)
+  }, 15_000)
+})
+
+describe('a camera\'s real AAC-ELD sound, from ffmpeg', () => {
+  it.skipIf(!encoders.h264 || !aacEld)('arrives as Opus, 20 ms apart, after the first picture', async () => {
+    const result = await view(ffmpegCamera(encoders.h264 as string, 'h264', 'aac-eld'), {}, () => wait(3500))
+    expect(result.started).toEqual({ codec: 'h264', audio: true })
+    const sounds = audio(result.frames)
+    expect(sounds.length).toBeGreaterThan(50)
+    expect(sounds.every(f => f.codec === 'opus' && f.data.length > 0)).toBe(true)
+    expect(sounds[1].timestamp - sounds[0].timestamp).toBe(20_000)
+    expect(result.frames.indexOf(sounds[0])).toBeGreaterThan(result.frames.indexOf(video(result.frames)[0]))
   }, 15_000)
 })
