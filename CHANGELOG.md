@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## v4.0.1 (Pending Release)
+
+### Features
+
+* add `FrameBridge`: a camera's video and sound as whole frames for a browser that decodes them with WebCodecs, sent over a connection the caller already has (a WebSocket), so a view works through a reverse proxy or from outside the local network, and HEVC cameras play without being converted; with `Depacketizer`, `avcCodecString` and `hevcCodecString`
+
 ## v4.0.0 (2026-12-16)
 
 ### Breaking Changes
