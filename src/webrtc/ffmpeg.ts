@@ -19,7 +19,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import process from 'node:process'
 
-import { bindSocket } from './udp.js'
+import { bindSocket, growReceiveBuffer } from './udp.js'
 
 export type Spawn = typeof nodeSpawn
 
@@ -326,6 +326,7 @@ abstract class Converter {
   /** Bind a loopback socket, closing it at once when the converter was stopped meanwhile */
   protected async bind(): Promise<dgram.Socket> {
     const socket = await bindSocket('127.0.0.1')
+    growReceiveBuffer(socket) // ffmpeg writes a whole keyframe at once: over 100 packets
     if (this.stopped) {
       socket.close()
       throw new Error('converter stopped')
