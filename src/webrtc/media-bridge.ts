@@ -13,7 +13,7 @@
 import type { Buffer } from 'node:buffer'
 import type dgram from 'node:dgram'
 
-import type { MediaStreamTrack, RTCIceCandidate, RTCPeerConnection, SrtcpSession, SrtpSession } from 'werift'
+import type { MediaStreamTrack, RTCIceCandidate, RTCPeerConnection, RtpPacket, SrtcpSession, SrtpSession } from 'werift'
 import type { FfmpegProvider, Spawn } from './ffmpeg.js'
 import type { AudioCodecName, CameraEndpoint, StreamTarget, VideoCodecName, VideoParameters } from './hap-stream.js'
 
@@ -24,7 +24,8 @@ import { CameraError } from './errors.js'
 import { AacEldToOpus, canConvertAudio, canConvertVideo, ffmpegVersion, findFfmpeg, HevcToH264, prefersSmallTier } from './ffmpeg.js'
 import { h264StreamInfo } from './h264-info.js'
 import { H264ParamSetFixer, startsKeyframe } from './h264-param-sets.js'
-import { OpusForwarder } from './opus.js'
+import { CAMERA_OPUS_PAYLOAD_TYPE, OpusForwarder } from './opus.js'
+import { TalkbackForwarder } from './talkback.js'
 import { bindSocket, growReceiveBuffer, localAddressFor, receiveBufferDrops } from './udp.js'
 
 /** ICE gathering budget: host candidates arrive within milliseconds, a stuck interface must not hold the answer */
@@ -75,6 +76,10 @@ export interface CameraStreamLike {
   encryptsWithOwnKey?: boolean
   /** The SSRC to send our RTCP from, when the camera was told one */
   videoSsrcOurs?: number
+  /** The SSRC to send talkback from, when the camera was told one */
+  audioSsrcOurs?: number
+  /** The payload type of the camera's audio, when the camera chooses it; read after audioCodecs() */
+  audioPayloadType?: number
   /** The payload type the camera sends its video under, when the camera chooses it; read after videoCodecs() */
   videoPayloadType?: number
 }
@@ -96,6 +101,8 @@ export interface BridgeStats {
   nacked: number
   /** Keyframe requests from the viewer */
   viewerKeyframeRequests: number
+  /** The viewer's audio packets sent to the camera's speaker */
+  talkbackPackets: number
 }
 
 /** A STUN or TURN server for ICE */
@@ -114,6 +121,8 @@ export interface CameraBridge {
   readonly audio?: boolean
   /** Whether the camera's video is converted (HEVC to H.264); known once the answer is built */
   readonly transcoded?: boolean
+  /** Whether the viewer's audio goes to the camera's speaker; known once the answer is built */
+  readonly talkback?: boolean
   /** The step the view is at, named in the log when it fails */
   readonly step?: string
   /** Counts for the log, read when the view ends */
@@ -157,6 +166,11 @@ export interface CameraBridgeOptions {
   maxH264Level?: number
   /** Ask a camera in software on weak (ARM) hardware for its small tier (640x360) when its video is converted */
   preferSmallVideo?: boolean
+  /**
+   * Send the viewer's audio to the camera's speaker. Set it only for a camera that has one. It needs an iOS 27 camera
+   * (TierCameraStream) with Opus audio, and a viewer that offers to send audio; otherwise the view is one-way.
+   */
+  talkback?: boolean
   /** Called with what happened and what to check, just before a view is reported 'stalled' */
   onStall?: (what: string, why: string) => void
 }
@@ -259,6 +273,8 @@ export class WebRTCBridge implements CameraBridge {
   private ffmpegInfo: Awaited<ReturnType<FfmpegProvider>> = null
   private convertAudio = false
   private opusForwarder?: OpusForwarder
+  private talkbackForwarder?: TalkbackForwarder
+  private talkbackSrtp?: SrtpSession
   private audioLogged = false
   private audioForwarded = false
   private strayLogged = false
@@ -301,10 +317,12 @@ export class WebRTCBridge implements CameraBridge {
     keyframes: 0,
     nacked: 0,
     viewerKeyframeRequests: 0,
+    talkbackPackets: 0,
   }
 
   public audio = false
   public transcoded = false
+  public talkback = false
   public step = 'starting'
 
   constructor(private readonly options: CameraBridgeOptions) {
@@ -439,6 +457,12 @@ export class WebRTCBridge implements CameraBridge {
     this.checkOpen()
     this.createPeer(address)
     const pc = this.pc as RTCPeerConnection
+    // Subscribed before the offer is applied, which is when werift announces the viewer's tracks
+    pc.onTrack.subscribe((track) => {
+      if (track.kind === 'audio') {
+        track.onReceiveRtp.subscribe(rtp => this.onViewerAudio(rtp))
+      }
+    })
     await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp })
     this.checkOpen()
     const transceivers = pc.getTransceivers()
@@ -489,7 +513,15 @@ export class WebRTCBridge implements CameraBridge {
     this.convertAudio = Boolean(audioTransceiver && !opus && aacEld && canConvertAudio(this.ffmpegInfo))
     const audioActive = passthrough || this.convertAudio
     if (audioActive && audioTransceiver) {
-      audioTransceiver.setDirection('sendonly')
+      const talkback = passthrough && this.canTalk(offerSdp)
+      audioTransceiver.setDirection(talkback
+        ? 'sendrecv'
+        : 'sendonly')
+      this.talkback = talkback
+      if (talkback) {
+        this.talkbackForwarder = new TalkbackForwarder(stream.audioSsrcOurs!, stream.audioPayloadType ?? CAMERA_OPUS_PAYLOAD_TYPE)
+        this.options.debug?.('talkback: the viewer\'s audio goes to the camera\'s speaker')
+      }
       await audioTransceiver.sender.replaceTrack(this.audioTrack as MediaStreamTrack)
       this.checkOpen()
     }
@@ -698,6 +730,18 @@ export class WebRTCBridge implements CameraBridge {
     socket.on('message', msg => this.onCameraPacket(msg))
     socket.on('error', err => this.options.debug?.(`camera socket error ${err.message}`))
 
+    if (this.talkbackForwarder) {
+      // An iOS 27 camera takes what we send under the key we gave it
+      this.talkbackSrtp = new SrtpSession({
+        keys: {
+          localMasterKey: key,
+          localMasterSalt: salt,
+          remoteMasterKey: camera.audioSrtpKey,
+          remoteMasterSalt: camera.audioSrtpSalt,
+        },
+        profile: 1,
+      })
+    }
     this.rtcpSsrc = stream.videoSsrcOurs ?? crypto.randomBytes(4).readUInt32BE()
     this.step = 'camera start'
     await stream.start({ ...this.video, audio: this.audioConfig })
@@ -770,6 +814,36 @@ export class WebRTCBridge implements CameraBridge {
         continue
       }
       this.writeTrack(this.track, p)
+    }
+  }
+
+  /** Whether this view can carry the viewer's voice to the camera: asked for, offered, and a camera that takes our Opus */
+  private canTalk(offerSdp: string): boolean {
+    const { stream, talkback } = this.options
+    if (!talkback || !stream.encryptsWithOwnKey || stream.audioSsrcOurs === undefined) {
+      return false
+    }
+    const audio = offerSdp.split(/^m=/m).find(section => section.startsWith('audio')) ?? ''
+    return !/^a=(?:recvonly|inactive)\s*$/m.test(audio)
+  }
+
+  /** The viewer's Opus, on to the camera's speaker */
+  private onViewerAudio(rtp: RtpPacket): void {
+    const { camera, socket, talkbackSrtp, talkbackForwarder } = this
+    if (this.closed || !camera || !socket || !talkbackSrtp || !talkbackForwarder) {
+      return
+    }
+    try {
+      const out = talkbackForwarder.convert(rtp.header, rtp.payload)
+      if (!out) {
+        return
+      }
+      socket.send(talkbackSrtp.encrypt(rtp.payload, new this.lib.RtpHeader(out)), camera.audioPort, camera.address)
+      if (this.counts.talkbackPackets++ === 0) {
+        this.options.debug?.(`${this.elapsed()} first talkback packet to the camera (${rtp.payload.length} bytes of Opus)`)
+      }
+    } catch (e) {
+      this.options.debug?.(`talkback packet not sent: ${(e as Error).message}`)
     }
   }
 

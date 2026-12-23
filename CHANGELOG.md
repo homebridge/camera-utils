@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Features
 
+* WebRTC: two-way audio with the `talkback` option: the viewer's Opus goes to the speaker of an iOS 27 camera
 * WebRTC: export `videoFilter`, `VideoEncoder` and `localAddressFor`, so a plugin can make its own stream from a camera (homebridge-gsh casts a doorbell to Google displays with them)
 
 ## v4.0.0 (2026-12-16)
