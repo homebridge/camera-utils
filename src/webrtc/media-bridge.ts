@@ -734,10 +734,9 @@ export class WebRTCBridge implements CameraBridge {
         payloadType: this.video.payloadType ?? 99,
         bitrate: this.video.bitrate ?? 1500,
         fps: this.video.fps ?? 30,
-        onRtp: (packet) => {
-          this.noteVideo(packet)
-          this.writeTrack(this.track, packet)
-        },
+        // a camera may send more than was asked (an iOS 27 camera with one 2592x1944 tier), more than an encoder takes
+        scale: { width: this.video.width ?? 1280, height: this.video.height ?? 720 },
+        onRtp: packet => this.onConvertedVideo(packet),
       })
     }
     if (this.convertAudio) {
@@ -749,6 +748,22 @@ export class WebRTCBridge implements CameraBridge {
         this.noteAudio()
         this.writeTrack(this.audioTrack, packet)
       })
+    }
+  }
+
+  /**
+   * The converter's H.264. Some encoders (the Raspberry Pi's) send SPS/PPS with their first keyframe only, so they are
+   * repeated with each one; and the video waits for the viewer to connect, or that first keyframe is lost.
+   * @param packet
+   */
+  private onConvertedVideo(packet: Buffer): void {
+    for (const p of this.h264Fix.process(packet)) {
+      this.noteVideo(p)
+      if (!this.connected) {
+        this.hold(p)
+        continue
+      }
+      this.writeTrack(this.track, p)
     }
   }
 
@@ -898,9 +913,14 @@ export class WebRTCBridge implements CameraBridge {
     }
   }
 
-  /** Keeps the video from the latest keyframe on, until the viewer is connected */
+  /**
+   * Keeps the video from the latest keyframe on, until the viewer is connected. A keyframe's SPS and PPS come in
+   * packets of their own with its timestamp: those are one keyframe, and the held video starts at the first of them.
+   * @param rtp
+   */
   private hold(rtp: Buffer): void {
-    if (startsKeyframe(rtp)) {
+    const last = this.held.at(-1)
+    if (startsKeyframe(rtp) && !(last && startsKeyframe(this.held[0]) && last.readUInt32BE(4) === rtp.readUInt32BE(4))) {
       this.held = []
     }
     if (this.held.length < MAX_HELD_PACKETS) {
@@ -1054,10 +1074,7 @@ export class WebRTCBridge implements CameraBridge {
         bitrate: size.bitrate ?? 1500,
         fps: this.video.fps ?? 30,
         scale: { width: size.width ?? 1280, height: size.height ?? 720 },
-        onRtp: (packet) => {
-          this.noteVideo(packet)
-          this.writeTrack(this.track, packet)
-        },
+        onRtp: packet => this.onConvertedVideo(packet),
       })
       this.transcoded = true
     } catch (e) {

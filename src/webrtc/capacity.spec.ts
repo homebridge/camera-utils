@@ -59,4 +59,14 @@ describe('chooseTier', () => {
   it('picks the smallest when all are larger', () => {
     expect(chooseTier(tiers, 100, 100).id).toBe(1)
   })
+
+  it('holds a portrait camera to the size turned on its side', () => {
+    const doorbell = [
+      { id: 1, width: 1920, height: 2560 },
+      { id: 2, width: 672, height: 896 },
+      { id: 3, width: 336, height: 448 },
+    ]
+    expect(chooseTier(doorbell, 1280, 720).id).toBe(2)
+    expect(chooseTier(doorbell, 720, 1280).id).toBe(2)
+  })
 })

@@ -71,7 +71,10 @@ interface Tiers {
  * @param height
  */
 export function chooseTier(tiers: VideoTier[], width: number, height: number): VideoTier {
-  const fitting = tiers.filter(t => t.width <= width && t.height <= height)
+  // a portrait camera (a doorbell) is held to the same size turned on its side
+  const long = Math.max(width, height)
+  const short = Math.min(width, height)
+  const fitting = tiers.filter(t => Math.max(t.width, t.height) <= long && Math.min(t.width, t.height) <= short)
   const area = (t: VideoTier) => t.width * t.height
   return fitting.length
     ? fitting.reduce((best, t) => (area(t) > area(best)
