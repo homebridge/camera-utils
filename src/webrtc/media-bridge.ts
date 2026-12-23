@@ -45,6 +45,11 @@ export const MEDIA_TIMEOUT = 10_000
 const DECRYPT_WARN_GAP = 10_000
 /** At most this many video packets are held before the browser connects (a few seconds of video) */
 const MAX_HELD_PACKETS = 2000
+/**
+ * Sent packets kept for a viewer that reports them missing. werift keeps 128, fewer than one large keyframe has, so the
+ * start of a lost keyframe could never be sent again.
+ */
+const RETRANSMISSION_PACKETS = 2048
 
 const DEFAULT_VIDEO: VideoParameters = {
   width: 1280,
@@ -367,6 +372,7 @@ export class WebRTCBridge implements CameraBridge {
       iceUseIpv6: false,
       iceUseLinkLocalAddress: false,
       bundlePolicy: 'max-bundle',
+      retransmissionHistory: { maxPackets: RETRANSMISSION_PACKETS },
       codecs: {
         video: [
           new RTCRtpCodecParameters({
