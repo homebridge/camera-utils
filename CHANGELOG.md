@@ -6,10 +6,13 @@ All notable changes to this project will be documented in this file. See [standa
 
 ### Bug Fixes
 
+* WebRTC: keep 2048 sent packets, not 128, for a viewer that reports them missing, so a large keyframe lost on the way can be sent again
+* WebRTC: give the video and audio converters' sockets the larger receive buffer the camera's socket has; Linux dropped part of each large keyframe, so converted video froze
 * WebRTC: convert video the Raspberry Pi's hardware encoder can play: Constrained Baseline, widths rounded to a multiple of 64 (other widths came out garbled), a camera's larger-than-asked stream (2592x1944) scaled down, SPS/PPS repeated with each keyframe, and the video held until the viewer connects; a portrait camera (a doorbell) now gets the tier that fits the size asked turned on its side, not its smallest
 
 ### Features
 
+* WebRTC: two-way audio with the `talkback` option: the viewer's Opus goes to the speaker of an iOS 27 camera
 * WebRTC: export `videoFilter`, `VideoEncoder` and `localAddressFor`, so a plugin can make its own stream from a camera (homebridge-gsh casts a doorbell to Google displays with them)
 
 ## v4.0.0 (2026-12-16)

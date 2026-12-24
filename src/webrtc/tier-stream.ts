@@ -120,6 +120,8 @@ function readAudioTier(t: Record<number, Buffer>): AudioTier {
 export class TierCameraStream extends HapCameraStream {
   public override readonly encryptsWithOwnKey = true
   public readonly audioSsrcOurs: number
+  /** The payload type of the camera's audio tiers, which it also expects on talkback; known once they are read */
+  public audioPayloadType?: number
   /** The tier the stream runs at, once started */
   public tier?: VideoTier
   private readonly iids: TierCameraIids
@@ -149,6 +151,7 @@ export class TierCameraStream extends HapCameraStream {
         throw new CameraError('ENDPOINT_UNREACHABLE', 'This camera offers no stream', 'Supported Video Stream Tiers lists no tier')
       }
       this.videoPayloadType = video.payloadType
+      this.audioPayloadType = audio.payloadType
       return { video, audio }
     })()
     return this.tiers
