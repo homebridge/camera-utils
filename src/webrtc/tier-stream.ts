@@ -71,7 +71,10 @@ interface Tiers {
  * @param height
  */
 export function chooseTier(tiers: VideoTier[], width: number, height: number): VideoTier {
-  const fitting = tiers.filter(t => t.width <= width && t.height <= height)
+  // a portrait camera (a doorbell) is held to the same size turned on its side
+  const long = Math.max(width, height)
+  const short = Math.min(width, height)
+  const fitting = tiers.filter(t => Math.max(t.width, t.height) <= long && Math.min(t.width, t.height) <= short)
   const area = (t: VideoTier) => t.width * t.height
   return fitting.length
     ? fitting.reduce((best, t) => (area(t) > area(best)
@@ -117,6 +120,8 @@ function readAudioTier(t: Record<number, Buffer>): AudioTier {
 export class TierCameraStream extends HapCameraStream {
   public override readonly encryptsWithOwnKey = true
   public readonly audioSsrcOurs: number
+  /** The payload type of the camera's audio tiers, which it also expects on talkback; known once they are read */
+  public audioPayloadType?: number
   /** The tier the stream runs at, once started */
   public tier?: VideoTier
   private readonly iids: TierCameraIids
@@ -146,6 +151,7 @@ export class TierCameraStream extends HapCameraStream {
         throw new CameraError('ENDPOINT_UNREACHABLE', 'This camera offers no stream', 'Supported Video Stream Tiers lists no tier')
       }
       this.videoPayloadType = video.payloadType
+      this.audioPayloadType = audio.payloadType
       return { video, audio }
     })()
     return this.tiers

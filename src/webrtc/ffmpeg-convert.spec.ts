@@ -1,9 +1,10 @@
 import type { Buffer } from 'node:buffer'
 import type { Spawn } from './ffmpeg.js'
+import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { HevcToH264, prefersSmallTier, resetFfmpegCache } from './ffmpeg.js'
+import { findFfmpeg, HevcToH264, prefersSmallTier, resetFfmpegCache, videoEncoderCandidates, videoFilter } from './ffmpeg.js'
 
 const info = {
   path: '/ffmpeg',
@@ -59,7 +60,59 @@ describe('hevcToH264', () => {
     expect(run.sdp).toContain('a=rtpmap:99 H264/90000')
     expect(run.sdp).toContain('a=fmtp:99 packetization-mode=1')
     const filter = run.args[run.args.indexOf('-vf') + 1]
-    expect(filter).toBe('scale=1280:720:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2')
+    expect(filter).toBe(videoFilter({ width: 1280, height: 720 })[1])
+  })
+})
+
+describe('videoFilter', () => {
+  it('is empty with no size and no width multiple', () => {
+    expect(videoFilter()).toEqual([])
+  })
+
+  it('rounds the width up to the encoder\'s multiple, keeping the aspect ratio', () => {
+    expect(videoFilter(undefined, 64)).toEqual(['-vf', 'scale=ceil(iw/64)*64:-2'])
+  })
+
+  /** The size ffmpeg makes of a test picture of this size through the filter */
+  async function filtered(width: number, height: number, filter: string[]): Promise<string | undefined> {
+    const ffmpeg = await findFfmpeg()
+    if (!ffmpeg) {
+      return undefined
+    }
+    const output = await new Promise<string>(resolve => execFile(ffmpeg.path, [
+      '-hide_banner',
+      '-f',
+      'lavfi',
+      '-i',
+      `testsrc=size=${width}x${height}:rate=1`,
+      '-frames:v',
+      '1',
+      ...filter,
+      '-f',
+      'null',
+      '-',
+    ], (_e, _out, err) => resolve(err)))
+    return output.match(/Output #0[\s\S]*?, (\d+x\d+)/)?.[1]
+  }
+
+  it('shrinks to fit, landscape or portrait, and never enlarges', async () => {
+    const size = await filtered(2592, 1944, videoFilter({ width: 1280, height: 720 }))
+    if (size === undefined) {
+      return // needs ffmpeg
+    }
+    expect(size).toBe('960x720')
+    expect(await filtered(1920, 2560, videoFilter({ width: 1280, height: 720 }))).toBe('720x960')
+    expect(await filtered(672, 896, videoFilter({ width: 1280, height: 720 }))).toBe('672x896')
+    expect(await filtered(336, 448, videoFilter({ width: 1280, height: 720 }, 64))).toBe('384x512')
+  }, 15_000)
+})
+
+describe('videoEncoderCandidates', () => {
+  it('asks the Raspberry Pi encoder for Constrained Baseline at a width it encodes cleanly', () => {
+    const [pi] = videoEncoderCandidates('linux', 'arm64')
+    expect(pi.name).toBe('h264_v4l2m2m')
+    expect(pi.args).toEqual(['-profile:v', '578'])
+    expect(pi.widthMultiple).toBe(64)
   })
 })
 

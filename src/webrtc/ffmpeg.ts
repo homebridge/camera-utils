@@ -19,7 +19,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import process from 'node:process'
 
-import { bindSocket } from './udp.js'
+import { bindSocket, growReceiveBuffer } from './udp.js'
 
 export type Spawn = typeof nodeSpawn
 
@@ -40,6 +40,8 @@ export interface VideoEncoder {
   decode: string[]
   /** Options that follow -c:v */
   args: string[]
+  /** A width the encoder needs a multiple of, or it garbles the picture */
+  widthMultiple?: number
 }
 
 /** Resolves with the ffmpeg to use, or null when none is usable */
@@ -228,7 +230,13 @@ export function videoEncoderCandidates(platform = process.platform, arch = proce
       name: 'h264_v4l2m2m',
       hardware: true,
       decode: [],
-      args: [],
+      // 578 is Constrained Baseline, as WebRTC negotiates: this encoder takes no profile names, and makes High without it
+      args: [
+        '-profile:v',
+        '578',
+      ],
+      // the Raspberry Pi encoder garbles the picture at any other width (336, 352 and 480 tested; 320, 384 and 640 are clean)
+      widthMultiple: 64,
     })
   }
   return candidates.concat(LIBX264)
@@ -318,6 +326,7 @@ abstract class Converter {
   /** Bind a loopback socket, closing it at once when the converter was stopped meanwhile */
   protected async bind(): Promise<dgram.Socket> {
     const socket = await bindSocket('127.0.0.1')
+    growReceiveBuffer(socket) // ffmpeg writes a whole keyframe at once: over 100 packets
     if (this.stopped) {
       socket.close()
       throw new Error('converter stopped')
@@ -476,6 +485,35 @@ export interface HevcStartOptions {
   onRtp: (packet: Buffer) => void
 }
 
+/**
+ * The -vf for a conversion: fit within the size asked, portrait or landscape as the camera sends it, never enlarging,
+ * with even dimensions; then a width the encoder takes.
+ * @param scale - the size asked, as landscape or portrait: the longer side limits the picture's longer side
+ * @param scale.width - its width
+ * @param scale.height - its height
+ * @param widthMultiple - from the encoder
+ */
+export function videoFilter(scale?: { width: number, height: number }, widthMultiple?: number): string[] {
+  const filters: string[] = []
+  if (scale) {
+    const long = Math.max(scale.width, scale.height)
+    const short = Math.min(scale.width, scale.height)
+    filters.push(
+      `scale='min(iw,if(gte(iw,ih),${long},${short}))':'min(ih,if(gte(iw,ih),${short},${long}))':force_original_aspect_ratio=decrease:flags=fast_bilinear`,
+      'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+    )
+  }
+  if (widthMultiple) {
+    filters.push(`scale=ceil(iw/${widthMultiple})*${widthMultiple}:-2`)
+  }
+  return filters.length
+    ? [
+        '-vf',
+        filters.join(','),
+      ]
+    : []
+}
+
 /** Converts the camera's HEVC video to H.264. The bridge decrypts and feeds plain RTP with write(). */
 export class HevcToH264 extends Converter {
   private input?: dgram.Socket
@@ -554,10 +592,7 @@ export class HevcToH264 extends Converter {
       '-an',
       '-pix_fmt',
       'yuv420p',
-      // fit within the size asked, keeping the aspect ratio and even dimensions
-      ...(scale
-        ? ['-vf', `scale=${scale.width}:${scale.height}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`]
-        : []),
+      ...videoFilter(scale, encoder.widthMultiple),
       '-c:v',
       encoder.name,
       ...encoder.args,
