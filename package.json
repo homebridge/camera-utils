@@ -65,16 +65,16 @@
   ],
   "dependencies": {
     "execa": "^10.2.1",
-    "ffmpeg-for-homebridge": "^2.2.2",
-    "pick-port": "^2.2.1",
+    "ffmpeg-for-homebridge": "^2.2.3",
+    "pick-port": "^2.3.0",
     "rxjs": "^7.8.2",
-    "systeminformation": "^6.0.0"
+    "systeminformation": "^6.7.1"
   },
   "files": [
     "dist"
   ],
   "devDependencies": {
-    "@antfu/eslint-config": "^10.0.0",
+    "@antfu/eslint-config": "^11.0.0",
     "@types/debug": "^4.1.13",
     "@types/fs-extra": "^11.0.4",
     "@types/node": "^26.6.12",
@@ -84,22 +84,34 @@
     "dotenv": "^18.0.10",
     "eslint": "^10.17.0",
     "eslint-plugin-format": "^2.0.1",
-    "nodemon": "^3.1.14",
-    "rimraf": "^6.1.4",
+    "nodemon": "^3.1.15",
+    "rimraf": "^6.1.7",
     "standard-version": "^9.5.0",
     "ts-node": "^10.9.2",
     "typedoc": "^0.28.20",
     "typescript": "^6.0.3",
-    "vite": "^8.4.2",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2",
-    "werift": "0.29.4"
+    "werift": "0.29.5"
+  },
+  "overrides": {
+    "micromark-extension-math": {
+      "katex": "0.19.5"
+    },
+    "oxfmt": {
+      "tinypool": "2.2.0"
+    }
   },
   "peerDependencies": {
-    "werift": "0.29.4"
+    "werift": "0.29.5"
   },
   "peerDependenciesMeta": {
     "werift": {
       "optional": true
     }
+  },
+  "allowScripts": {
+    "ffmpeg-for-homebridge": true,
+    "fsevents": false
   }
 }
