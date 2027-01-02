@@ -9,6 +9,10 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "daily"
+    ignore:
+      # ffmpeg-for-homebridge 3 needs Node.js 24. Stay on 2.x while Node.js 22 is supported.
+      - dependency-name: "ffmpeg-for-homebridge"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
